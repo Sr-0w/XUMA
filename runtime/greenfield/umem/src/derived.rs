@@ -97,9 +97,10 @@ pub struct Invalidation {
     pub at: (u64, u64),
     /// A content cause: every write of the batch that touched the object, by any writer (the
     /// title's exact writes, the guards' blocks, our GPU's), at the object's own addresses,
-    /// clipped to the bytes it was made from and merged (a refill of those bytes only). Empty for
-    /// `Cause::Mapping`.
-    pub ranges: Vec<(u64, u64)>,
+    /// clipped to the bytes it was made from and merged per writer (a refill of those bytes only;
+    /// a guard block, `Writer::TitlePage`, says a store may be somewhere in it, not that the bytes
+    /// changed), in address order. Empty for `Cause::Mapping`.
+    pub ranges: Vec<(u64, u64, Writer)>,
 }
 
 /// Who wrote title memory (contract C8.2; docs/xuma/one-write-path.md section 2).
@@ -537,7 +538,7 @@ impl Registry {
         // Per object written: the first write that touched it and the strongest writer.
         // and the exact title writes, at the object's own addresses.
         #[allow(clippy::type_complexity)]
-        let mut written: HashMap<u64, (u64, u64, (u64, u64), Writer, Vec<(u64, u64)>, Vec<(u64, u64)>)> = HashMap::new();
+        let mut written: HashMap<u64, (u64, u64, (u64, u64), Writer, Vec<(u64, u64)>, Vec<(u64, u64, Writer)>)> = HashMap::new();
         let strength = |w: Writer| match w {
             Writer::Gpu => 0,
             Writer::TitlePage => 1,
@@ -571,7 +572,7 @@ impl Registry {
                         if p.by == Writer::Title {
                             w.4.push((at, p.len));
                         }
-                        w.5.push((at, p.len));
+                        w.5.push((at, p.len, p.by));
                     }
                 }
                 continue;
@@ -617,7 +618,7 @@ impl Registry {
         // is (or becomes) invalid, whose owner drops it anyway.
         let going: HashSet<u64> = gone.iter().map(|g| g.2).collect();
         #[allow(clippy::type_complexity)]
-        let mut told: Vec<(u64, u64, u64, (u64, u64), Writer, Vec<(u64, u64)>, Vec<(u64, u64)>)> = written.into_iter().filter(|(id, _)| !going.contains(id)).map(|(id, w)| (w.0, w.1, id, w.2, w.3, w.4, w.5)).collect();
+        let mut told: Vec<(u64, u64, u64, (u64, u64), Writer, Vec<(u64, u64)>, Vec<(u64, u64, Writer)>)> = written.into_iter().filter(|(id, _)| !going.contains(id)).map(|(id, w)| (w.0, w.1, id, w.2, w.3, w.4, w.5)).collect();
         told.sort_unstable_by_key(|w| (w.0, w.1, w.2));
         for (seq, stream, id, at, by, exact, all) in told {
             let Some(o) = self.objects.get_mut(&id) else { continue };
@@ -631,7 +632,12 @@ impl Registry {
                     Writer::Gpu => Cause::GpuContent,
                 };
                 let whole = cause == Cause::Content && covered(&o.ranges, exact.into_iter());
-                let ranges = clip_merge(&o.ranges, &all);
+                let mut ranges: Vec<(u64, u64, Writer)> = Vec::new();
+                for by in [Writer::Title, Writer::TitlePage, Writer::Gpu] {
+                    let mine: Vec<(u64, u64)> = all.iter().filter(|w| w.2 == by).map(|w| (w.0, w.1)).collect();
+                    ranges.extend(clip_merge(&o.ranges, &mine).into_iter().map(|(a, n)| (a, n, by)));
+                }
+                ranges.sort_unstable_by_key(|r| (r.0, r.1));
                 self.out.push(Invalidation { id: DerivedId(id), kind: o.kind, seq, stream, cause, whole, at, ranges });
             }
         }
@@ -1529,11 +1535,17 @@ mod tests {
         let inv = r.take_invalidated();
         assert_eq!(inv.len(), 1);
         assert_eq!(inv[0].cause, Cause::Content);
-        assert_eq!(inv[0].ranges, vec![(A + 0x900, 0x180), (A + PAGE, 0x400)]);
+        // Per writer: the exact write and our GPU's overlapping one are not merged together.
+        assert_eq!(inv[0].ranges, vec![(A + 0x900, 0x100, Writer::Title), (A + 0x980, 0x100, Writer::Gpu), (A + PAGE, 0x400, Writer::TitlePage)]);
         // Clipped to its last byte.
         r.wrote(&l, A + PAGE + 0x700, 0x400, 0);
         r.advance(&mut l, 0);
-        assert_eq!(r.take_invalidated()[0].ranges, vec![(A + PAGE + 0x700, 0x100)]);
+        assert_eq!(r.take_invalidated()[0].ranges, vec![(A + PAGE + 0x700, 0x100, Writer::Title)]);
+        // Two writes of one writer that touch are merged.
+        r.wrote(&l, A + 0x800, 0x10, 0);
+        r.wrote(&l, A + 0x810, 0x10, 0);
+        r.advance(&mut l, 0);
+        assert_eq!(r.take_invalidated()[0].ranges, vec![(A + 0x800, 0x20, Writer::Title)]);
         l.unmap(A, PAGE).unwrap();
         r.advance(&mut l, 0);
         let inv = r.take_invalidated();

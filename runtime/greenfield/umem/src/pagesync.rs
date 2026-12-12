@@ -278,6 +278,15 @@ pub fn state(at: u64) -> State {
     ledger::lock().sync_state(at)
 }
 
+/// Where the title sees the bytes of `pages` now: (address, bytes) runs at every address that
+/// shows each page ([`Ledger::views_of_run`] per page), in address order.
+pub fn views_of_pages(pages: &[Owed]) -> Vec<(u64, u64)> {
+    let l = ledger::lock();
+    let mut out: Vec<(u64, u64)> = pages.iter().flat_map(|p| l.views_of_run(&[p.number], u64::from(p.offset), u64::from(p.len))).collect();
+    out.sort_unstable();
+    out
+}
+
 /// See [`Ledger::views_at`], on the process's ledger.
 pub fn views_at(at: u64) -> Vec<u64> {
     ledger::lock().views_at(at)
