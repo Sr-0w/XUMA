@@ -730,6 +730,9 @@ pub struct HostShader {
     /// [`stores`] bits (buffer, image, global or flat, scalar), from its instructions. 0: it
     /// stores nothing to memory (render targets and depth are the op's, not the program's).
     pub stores: u8,
+    /// Contract C9.5 (docs/xuma/audit/memory.md M9): where the program stores into title memory
+    /// (root views, table ranges, computed addresses); None where not worked out.
+    pub store_set: Option<stores::StoreSet>,
     /// With [`hw_rt`]: its ray queries (empty otherwise, and for programs
     /// without any).
     pub ray_queries: RayQueries,
@@ -892,6 +895,7 @@ pub fn emit(
     // instructions store.
     emit_inner(c, native, p, st, io, res).map(|mut shader| {
         shader.stores = stores::of(p);
+        shader.store_set = Some(stores::set_of(native, p, res));
         shader
     })
 }
@@ -1522,6 +1526,7 @@ fn emit_program_plain(
         root_indexed_views: res.root_indexed_views.clone(),
         kept_per_lane: None,
         stores: crate::emit::stores::UNKNOWN,
+        store_set: None,
         ray_queries: RayQueries { tlas_srvs: l.tlas_srvs, ..l.ray_queries },
     };
     Ok((shader, wave_size))
@@ -2528,6 +2533,7 @@ mod tests {
             root_indexed_views: Vec::new(),
             kept_per_lane: None,
             stores: crate::emit::stores::UNKNOWN,
+        store_set: None,
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -2543,6 +2549,7 @@ mod tests {
                 root_indexed_views: Vec::new(),
                 kept_per_lane: None,
                 stores: crate::emit::stores::UNKNOWN,
+        store_set: None,
             })
         };
         let ps = file("XUMA_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
@@ -3442,6 +3449,7 @@ mod barycentric_tests {
             root_indexed_views: Vec::new(),
             kept_per_lane: None,
             stores: crate::emit::stores::UNKNOWN,
+        store_set: None,
         };
         validate(&vs);
         // One triangle covers an 8x8 target, with attribute values 2, 6, 10.
@@ -3942,6 +3950,99 @@ pub mod stores {
     pub const SCALAR: u8 = 8;
     /// Not known (a program not translated from the console's instructions): may store anywhere.
     pub const UNKNOWN: u8 = 0xFF;
+
+    /// Where a program stores into title memory (contract C9.5, the meta's `stores`): the root
+    /// views (root slot, the bytes from the root address when bounded), the table ranges of
+    /// unordered buffer views (root slot, bytes of the table `[from, to)`, `to` unbounded for an
+    /// index computed at run time), and whether it stores through an address it computes or
+    /// loads (anywhere). Texture stores are not listed: they write images, not title memory
+    /// through this path.
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub struct StoreSet {
+        pub roots: Vec<(u8, Option<(u32, u32)>)>,
+        pub tables: Vec<(u8, u32, Option<u32>)>,
+        pub address: bool,
+    }
+
+    /// [`StoreSet`] of a program: each buffer store or atomic by the descriptor it uses
+    /// (`resource::Resources::descriptors`), each scalar or global store as an address.
+    pub fn set_of(native: &crate::native::NativeProgram, p: &crate::ir::Program, res: &crate::resource::Resources) -> StoreSet {
+        use crate::native::RootType;
+        use crate::resource::Source;
+        let mut set = StoreSet::default();
+        for (b, block) in p.blocks.iter().enumerate() {
+            for (i, inst) in block.insts.iter().enumerate() {
+                let name = inst.name();
+                match kind(name) {
+                    BUFFER => {}
+                    // A scalar store through a descriptor is a buffer view's; through an address
+                    // (`s_store`, `s_atomic`) anywhere.
+                    SCALAR if name.starts_with("s_buffer") => {}
+                    SCALAR | GLOBAL => {
+                        set.address = true;
+                        continue;
+                    }
+                    _ => continue,
+                }
+                let Some(d) = res.descriptors.iter().find(|d| d.site == (b, i) && d.role == crate::resource::Role::Resource) else {
+                    set.address = true;
+                    continue;
+                };
+                for leaf in d.source.leaves() {
+                    match leaf {
+                        Source::Loaded { load, first } => {
+                            let Some(&(_, a)) = res.scalar.iter().find(|(s, _)| s == load) else {
+                                set.address = true;
+                                continue;
+                            };
+                            match native.layout.get(a.param) {
+                                Some(rp) if rp.root == RootType::Table => {
+                                    let from = (a.offset + 4 * u32::from(*first)) & !31;
+                                    let to = a.dynamic.is_none().then_some(from + 32);
+                                    set.tables.push((rp.slot, from, to));
+                                }
+                                // From the heap by an index the program computes, or a descriptor
+                                // read out of memory: any buffer view.
+                                _ => set.address = true,
+                            }
+                        }
+                        Source::Built { address, .. } => match native.layout.get(address.param) {
+                            Some(rp) if rp.root == RootType::Descriptor => set.roots.push((rp.slot, None)),
+                            _ => set.address = true,
+                        },
+                        _ => set.address = true,
+                    }
+                }
+            }
+        }
+        set.roots.sort_unstable();
+        set.roots.dedup();
+        // One range per table: from the lowest descriptor to past the highest (unbounded if any is).
+        set.tables.sort_unstable();
+        let mut tables: Vec<(u8, u32, Option<u32>)> = Vec::new();
+        for (slot, from, to) in set.tables.drain(..) {
+            match tables.last_mut() {
+                Some(t) if t.0 == slot => {
+                    t.2 = match (t.2, to) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        _ => None,
+                    };
+                }
+                _ => tables.push((slot, from, to)),
+            }
+        }
+        set.tables = tables;
+        set
+    }
+
+    /// The meta's `stores` member (with its leading comma): `{"roots": [[slot, lo, hi], ...],
+    /// "tables": [[slot, from, to], ...], "address": bool}`, null where unbounded.
+    pub fn meta_json(set: &StoreSet) -> String {
+        let n = |v: Option<u32>| v.map_or("null".to_owned(), |v| v.to_string());
+        let roots: Vec<String> = set.roots.iter().map(|&(slot, span)| format!("[{slot},{},{}]", n(span.map(|s| s.0)), n(span.map(|s| s.1)))).collect();
+        let tables: Vec<String> = set.tables.iter().map(|&(slot, from, to)| format!("[{slot},{from},{}]", n(to))).collect();
+        format!(",\"stores\":{{\"roots\":[{}],\"tables\":[{}],\"address\":{}}}", roots.join(","), tables.join(","), set.address)
+    }
 
     /// The kinds of memory a program's instructions store to (stores and atomics).
     pub fn of(p: &crate::ir::Program) -> u8 {

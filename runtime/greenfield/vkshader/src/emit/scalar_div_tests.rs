@@ -22,6 +22,7 @@ fn host_shader(l: super::lower::Lowered) -> HostShader {
         root_indexed_views: Vec::new(),
         kept_per_lane: None,
         stores: 0,
+        store_set: None,
     }
 }
 

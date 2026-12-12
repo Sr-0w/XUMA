@@ -37,6 +37,7 @@ fn probe() {
             root_indexed_views: Vec::new(),
             kept_per_lane: None,
             stores: 0,
+            store_set: None,
         };
         let (root, pso) = match host.compute_pipeline(&shader) {
             Ok(made) => made,

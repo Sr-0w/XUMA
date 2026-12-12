@@ -442,6 +442,7 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
             kept_per_lane: None,
             // (the D3D12 path's cache keeps no stores mask either: may store anywhere)
             stores: xuma_vkshader::emit::stores::UNKNOWN,
+            store_set: None,
             ray_queries,
         },
         made_by,
@@ -481,6 +482,7 @@ mod tests {
             }],
             kept_per_lane: None,
             stores: xuma_vkshader::emit::stores::UNKNOWN,
+            store_set: None,
             ray_queries: Default::default(),
         }
     }

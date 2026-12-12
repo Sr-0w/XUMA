@@ -615,6 +615,7 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         root_indexed_views: Vec::new(),
         kept_per_lane: None,
         stores: crate::emit::stores::UNKNOWN,
+        store_set: None,
     }
 }
 

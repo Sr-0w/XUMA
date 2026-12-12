@@ -248,7 +248,7 @@ pub(crate) fn parse(stage: &str, meta: &[u8]) -> Result<Translated, String> {
             })
             .collect()
     });
-    Ok(Translated { spirv: vec![], stage: stage.to_owned(), user_words, user_dwords, roots, static_samplers: samplers_len(&meta), samplers, push_base: push_base_of(stage), threads, waves: Waves::from_meta(&meta), inputs, kept_per_lane: meta["kept_per_lane"].as_str().map(str::to_owned), tlas: tlas_of(&meta), stores: meta["stores"].as_u64().map(|m| m as u8) })
+    Ok(Translated { spirv: vec![], stage: stage.to_owned(), user_words, user_dwords, roots, static_samplers: samplers_len(&meta), samplers, push_base: push_base_of(stage), threads, waves: Waves::from_meta(&meta), inputs, kept_per_lane: meta["kept_per_lane"].as_str().map(str::to_owned), tlas: tlas_of(&meta), stores: meta["store_kinds"].as_u64().map(|m| m as u8) })
 }
 
 /// The static samplers of a translation's meta (s0, s1, ... as translate-dir lists them).

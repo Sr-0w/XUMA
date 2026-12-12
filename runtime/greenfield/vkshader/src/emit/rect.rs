@@ -418,6 +418,7 @@ mod tests {
             root_indexed_views: Vec::new(),
             kept_per_lane: None,
             stores: crate::emit::stores::UNKNOWN,
+            store_set: None,
         };
         (
             host(crate::native::HwStage::Vs, vs),

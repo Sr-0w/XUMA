@@ -42,6 +42,7 @@ fn build_for_host(words: &[u32], buffers: bool) -> HostShader {
         root_indexed_views: Vec::new(),
         kept_per_lane: None,
         stores: 0,
+        store_set: None,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone())
@@ -495,6 +496,7 @@ fn immediate_sampler_chosen_by_control_flow() {
             root_indexed_views: Vec::new(),
             kept_per_lane: None,
             stores: 0,
+            store_set: None,
         };
         if let Ok(mut v) =
             validator::Validator::load(validator::Validator::default_path().as_deref())
@@ -784,6 +786,50 @@ fn a_fixed_table_descriptor_is_looked_up_in_the_entry_block() {
     assert!(instruction_count(&census, "blocks") > 1, "the loop's body is a block of its own");
     assert!(instruction_count(&census, "buffer_load") > 0);
     assert_eq!(instruction_count(&census, "descriptor_reads_late"), 0);
+}
+
+/// Contract C9.5 (M9): where a program stores into title memory. The looped program stores
+/// through the unordered buffer view at bytes 64-95 of the table in root slot 0; a program that
+/// stores through an address it computes (`global_store`) stores anywhere.
+#[test]
+fn store_sets_name_the_tables_roots_and_addresses_stored_through() {
+    let set = |words: &[u32]| {
+        let native = program(words, true);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+        super::stores::set_of(&native, &p, &res)
+    };
+    let looped = set(LOOPED_BUFFER_READ);
+    assert_eq!(looped, super::stores::StoreSet { roots: vec![], tables: vec![(0, 64, Some(96))], address: false });
+    assert_eq!(super::stores::meta_json(&looped), ",\"stores\":{\"roots\":[],\"tables\":[[0,64,96]],\"address\":false}");
+    // A raw view the program builds over the root descriptor of slot 3 (s2:s3), as the title's
+    // mesh shaders do over theirs: the root is stored through, unbounded.
+    let root = {
+        let words: &[u32] = &[
+            0xBE88_0302, // s_mov_b32 s8, s2
+            0xBE89_0303, // s_mov_b32 s9, s3
+            0xBE8A_03C1, // s_mov_b32 s10, -1
+            0xBE8B_03FF, 0x1101_4FAC, // s_mov_b32 s11, 0x11014fac
+            0x7E02_0280, // v_mov_b32 v1, 0
+            0x7E00_0280, // v_mov_b32 v0, 0
+            0xE070_1000, 0x8002_0100, // buffer_store_dword v1, v0, s[8:11], 0 offen
+            0xBF81_0000, // s_endpgm
+        ];
+        let mut native = program(words, true);
+        native.layout = vec![RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 0, slot: 0 }, RootParam { root: RootType::Descriptor, table_offset_dwords: 0, sgprs: 2, base_register: 0, user_data: 2, slot: 3 }];
+        native.used = vec![UsedResource { kind: ResourceType::Uav, root: RootType::Descriptor, table_offset_dwords: 0, lower_bound: 0, stride: 1, dwords: 4, user_data: 2, slot: 3 }];
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+        super::stores::set_of(&native, &p, &res)
+    };
+    assert_eq!(root, super::stores::StoreSet { roots: vec![(3, None)], tables: vec![], address: false });
+    let none = set(&[0xBF81_0000]);
+    assert_eq!(none, super::stores::StoreSet::default());
+    assert_eq!(super::stores::meta_json(&none), ",\"stores\":{\"roots\":[],\"tables\":[],\"address\":false}");
+    let rows = super::stores::meta_json(&super::stores::StoreSet { roots: vec![(3, None), (4, Some((0, 64)))], tables: vec![(1, 0, None)], address: true });
+    assert_eq!(rows, ",\"stores\":{\"roots\":[[3,null,null],[4,0,64]],\"tables\":[[1,0,null]],\"address\":true}");
 }
 
 /// Pass B item 4, the use bit: with direct descriptors a texel read marks the host index its

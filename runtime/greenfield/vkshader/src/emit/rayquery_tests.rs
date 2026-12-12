@@ -280,6 +280,7 @@ fn ray_query_program_with(positions: bool) -> HostShader {
         root_indexed_views: Vec::new(),
         kept_per_lane: None,
         stores: 0,
+        store_set: None,
         ray_queries: super::RayQueries {
             tlas_srvs: vec![(SLOT_TLAS_BASE, 1, 0)],
             found: [1, 0],

@@ -51,6 +51,7 @@ fn compute(words: &[u32], used: &[(ResourceType, u32)]) -> crate::emit::vkhost_t
             root_indexed_views: res.root_indexed_views,
             kept_per_lane: None,
             stores: 0,
+            store_set: None,
         };
         if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
             v.validate(&mut cs.dxil).unwrap();
