@@ -199,3 +199,25 @@ Consequences:
   shape gets a derived conversion at its consumer, never a write-back into the same page.
 * Budget: native VRAM chunks in umem's VRAM kind; derived card pages in a `Card` account of
   budget.rs, charged when umem makes them; images over them charge nothing; one heap.
+
+## Open at the end of session 2 (2026-12-12): what the next session continues
+
+* **xr80 zero vertex page (priority, lead):** page 0x22b2b0 shown at 3 addresses, CPU view of
+  0xc88765230 reads zero, no writer seen. Proven on the CPU: one page mapped into a pool,
+  scattered into a CPU view and page-mapping-copied to a third range is one page for writes
+  through any view and by number (`one_page_at_three_addresses_is_one_page`). No "pending
+  page-mapping copy" DirectStorage warning in xr80. Hypotheses left: (a) the bytes were written
+  into the page the destination showed *before* a queue-ordered mapping was applied (C3 gap G;
+  through a path that does not log: a kernel read or a CPU store); (b) a mapping refused
+  (`CopySource`: source page showed no physical page) left the destination on another page;
+  (c) nothing wrote it. The run that decides: `XUMA_PAGE_HISTORY=1
+  XUMA_PAGE_WATCH=0xc88765230,0xc887676b0` (every shown/hidden/remapped/DirectStorage event of
+  those pages and of every view of the physical pages they show, logged as it happens).
+* **M7:** image side done (`make_streamed`, `grow`); still to wire in renderer/placed.rs: one
+  texture per (address, description) for 2D streamed placed textures, `grow` instead of a new
+  texture when a lower level is named, re-registration over the longer prefix, and
+  `fills.owe(id, Part{exact: grow's ranges})` + refill.
+* **M20:** waits for `xr-target-probe` (compression of page-bound targets). Every M20 card page
+  is derived (no native VRAM title page on this title, b995dabe); M18's read guards and the SYNC
+  write-backs cover their CPU side.
+* **M9:** consumer side wired; waits for the translator's `stores` field (spec above).

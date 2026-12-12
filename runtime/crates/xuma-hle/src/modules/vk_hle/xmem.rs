@@ -1009,11 +1009,36 @@ mod history {
         }
         q.push_back(e);
     }
+    /// `XUMA_PAGE_WATCH=<address>,...` (with `XUMA_PAGE_HISTORY=1`): every event of the 64 KiB
+    /// pages at those title addresses, and of every physical page they were seen to show (so its
+    /// other views' events too), is logged as it happens (C1: one page at several addresses; the
+    /// xr80 meshes whose vertex page read zero).
+    static WATCH: LazyLock<Mutex<(Vec<usize>, Vec<(usize, usize)>)>> = LazyLock::new(|| {
+        let vas = std::env::var("XUMA_PAGE_WATCH").unwrap_or_default().split(',').filter_map(|a| usize::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok()).map(|a| a & !(super::PAGE - 1)).collect();
+        Mutex::new((vas, Vec::new()))
+    });
+
+    fn watched(kind: u8, va: usize, section: usize, index: usize) {
+        let mut w = WATCH.lock().unwrap_or_else(|p| p.into_inner());
+        if w.0.is_empty() {
+            return;
+        }
+        let page = va & !(super::PAGE - 1);
+        let by_va = va != 0 && w.0.contains(&page);
+        if by_va && section != 0 && !w.1.contains(&(section, index)) {
+            w.1.push((section, index));
+        }
+        if by_va || (section != 0 && w.1.contains(&(section, index))) {
+            tracing::warn!(kind = %(kind as char), va = format_args!("{va:#x}"), section = format_args!("{section:#x}"), index, ms = now(), "page watch");
+        }
+    }
+
     /// `kind` for the title's calls; the remapper's own is the lowercase/'R' twin.
     pub(super) fn note(kind: u8, va: usize, section: usize, index: usize) {
         if !*ON {
             return;
         }
+        watched(kind, va, section, index);
         let remapper = std::thread::current().name() == Some("vkback-remaps");
         let kind = match (kind, remapper) {
             (b'S', true) => b'R',
@@ -3687,6 +3712,48 @@ mod tests {
         assert!(!map_alias(b as u64, at(a, 1) as u64, PAGE as u64));
         assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
         assert_eq!(XMemIsToolsMemAvailable(), 0);
+    }
+
+    /// C1 (xr80, the meshes whose vertex page read zero): one physical page shown at three
+    /// addresses the way the title's page pool does it (memory.md E3): mapped into the pool
+    /// (`XMemMapPhysicalPages`), scattered into a CPU view (`XMemMapPhysicalPagesScatter`) and
+    /// copied by the queue's page mapping into a third range (`map_alias`). A write through any of
+    /// them, or into the page by number (DirectStorage's page lists), reads back through the
+    /// other two: one page, never three.
+    #[test]
+    fn one_page_at_three_addresses_is_one_page() {
+        let mut pages = [0usize; 1];
+        let mut n = 1;
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
+        let reserve = || XMemVirtualAlloc(std::ptr::null_mut(), PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        let (pool, cpu, dest) = (reserve(), reserve(), reserve());
+        assert!(!pool.is_null() && !cpu.is_null() && !dest.is_null());
+        assert_eq!(XMemMapPhysicalPages(pool, 1, pages.as_ptr()), pool);
+        assert_eq!(XMemMapPhysicalPagesScatter([cpu].as_ptr(), 1, pages.as_ptr()), 1);
+        assert!(map_alias(dest as u64, pool as u64, PAGE as u64));
+        let views = [pool, cpu, dest];
+        for (k, &w) in views.iter().enumerate() {
+            // SAFETY: every view is mapped read-write.
+            unsafe { w.cast::<u8>().add(16 + k).write(0x40 + k as u8) };
+        }
+        assert!(write_physical(&pages, 32, &[0x77]));
+        for &r in &views {
+            for k in 0..3 {
+                // SAFETY: mapped read-write.
+                assert_eq!(unsafe { r.cast::<u8>().add(16 + k).read() }, 0x40 + k as u8, "a write through view {k} not seen at {r:p}");
+            }
+            // SAFETY: as above.
+            assert_eq!(unsafe { r.cast::<u8>().add(32).read() }, 0x77, "a write by page number not seen at {r:p}");
+        }
+        // The ledger: one page, three views.
+        let state = umem::pagesync::state(dest as u64);
+        assert_eq!(state.views, 3, "{state:?}");
+        assert_eq!(umem::pagesync::state(cpu as u64).number, state.number);
+        assert_eq!(umem::pagesync::state(pool as u64).number, state.number);
+        for &w in &views {
+            assert_eq!(XMemMapPhysicalPages(w, 1, std::ptr::null()), w);
+        }
+        assert_eq!(XMemFreePhysicalPages(1, pages.as_ptr()), 1);
     }
 
     /// A remap or a page-mapping copy that cannot be served changes nothing:
