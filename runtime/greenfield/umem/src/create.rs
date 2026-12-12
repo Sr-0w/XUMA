@@ -25,7 +25,7 @@ impl Memory {
             if va_report || names { iexts.push(ash::ext::debug_utils::NAME.as_ptr()); }
             // `XUMA_VK_VALIDATION` (diagnostics): the Khronos validation layer, its messages counted
             // and each logged once (validation.rs).
-            let validation = crate::validation::requested();
+            let validation = crate::validation::checked().map_err(Error::Setup)?;
             let layer_settings = match validation {
                 Some(_) => crate::validation::prepare(&entry, &mut iexts).map_err(Error::Setup)?,
                 None => false,

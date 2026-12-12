@@ -3,15 +3,15 @@
 #
 #   vk-validate-probes.sh OUT_DIR [MODE]
 #
-# MODE: XUMA_VK_VALIDATION's value (default `sync`: core and synchronization checks; `gpuav` or
-# `sync,gpuav` add GPU-assisted validation). Each probe's output goes to OUT_DIR/<probe>.log;
+# MODE: XUMA_VK_VALIDATION's value (default `core`; `sync` and `gpuav` are independent modes,
+# combinable as `core,sync`). Each probe's output goes to OUT_DIR/<probe>.log;
 # the distinct VUIDs of all of them to OUT_DIR/vuids.txt. Needs the probes built
 # (cargo build --release -p xuma-render --bins) and the layer at XUMA_VVL_DIR (default
 # ext/vvl beside the repository). Takes the GPU lock of the common brief; refuses while a bench
 # holds BENCH.lock.
 set -u
 OUT=${1:?usage: vk-validate-probes.sh OUT_DIR [MODE]}
-MODE=${2:-sync}
+MODE=${2:-core}
 HERE=$(cd "$(dirname "$0")/../.." && pwd)
 BIN=$HERE/target/release
 VVL=${XUMA_VVL_DIR:-$HOME/Documents/Projects/ext/vvl}
