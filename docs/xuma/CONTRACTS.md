@@ -92,9 +92,15 @@ lands.
     VK_EXT_external_memory_host and bound sparse into the title windows. This breaks
     VUID-VkSparseMemoryBind-memory-02731: AMD's Windows driver reports no external handle type
     compatible with sparse buffers, though it implements the bind.
-  * *Scope.* Only CPU/GPU-shared title memory, only on AMD's Windows driver. Memory Vulkan
-    allocates (GPU-only title memory, once its contract is proven) is bound conformantly. On RADV
-    the same design is conformant.
+  * *Scope.* Only CPU/GPU-shared title memory, only on AMD's Windows driver. On RADV the same
+    design is conformant.
+  * *GPU-only title memory* is outside the exception (umem `protection.rs`, `commit_gpu_only`).
+    It is memory committed with GPU access and no CPU access, decoded by the protection's CPU and
+    GPU bits (0x800 is GPU no access).
+    * It is native VRAM, bound conformantly, with no CPU view.
+    * An alias binds the same VRAM page; a CPU view or CPU access asked over it is refused
+      (rule 32).
+    * The reference title has none (umem-conformance-study.md, "The console contract").
   * *Check.*
     * Start-up probe (umem `os_win.rs` `probe_host_sparse`): a section page bound sparse shows the
       same bytes CPU (through an alias view) -> GPU and GPU -> CPU, and a remap of the sparse page

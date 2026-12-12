@@ -268,7 +268,88 @@ On RADV the same design is conformant as it stands.
    such memory correctly. If AMD reports it, A/B becomes conformant unchanged. Another way out:
    `VK_EXT_map_memory_placed` on Windows would make D possible.
 
-## Migration plan (not started: umem is not changed before the integrator agrees)
+## The console contract on GPU-only memory (lead's condition for H, 2026-12-12)
+
+What the platform's references say, in our words:
+* **The protection word.**
+  * The low byte is the CPU's protection, as on any Windows: none, read, read-write, write-copy
+    and the execute forms, plus no-cache 0x200 and write-combine 0x400.
+  * Above it is the GPU's: 0x800 no access, 0x1000 read, 0x2000 read-write, 0x4000/0x8000/0x10000
+    the execute forms, plus coherent 0x20000 and GPU no-cache 0x40000.
+  * **0x800 means "the GPU has no access"**. umem and the HLE's view-space census read it as "GPU
+    memory without CPU access" (fixed, below).
+* **How the reference title asks for memory** (the title's runtime, read in Ghidra read-only: call
+  sites of the memory imports, `G:\victory-re\XmemCallSites.txt`; and a new script outside the
+  repository, `xuma-work\ghidra-umem`).
+  * Every commit is CPU read-write: 0x2004, 0x22004, 0x2404, 0x42404 and 4.
+  * Its physical pool is viewed through three reservations over the same pages: 4 (CPU only),
+    0x801 (CPU none, GPU none) and 0x2004 (CPU and GPU read-write).
+  * The title imports no protection-change function at all, so a protection is never changed
+    after the allocation.
+  * Committed (virtual) memory has no alias API: only physical pages can be shown at several
+    addresses.
+* **What the runs show** (xr62, xr78, xr79: the same in all three).
+  * Committed title memory by class: 0x22004 2331 MB, 0x2404 2294 MB, 0x2004 50 MB, 0x42404
+    0 MB, all CPU read-write.
+  * Every pool page ever shown is shown through the CPU read-write space 0x2004.
+* **Conclusion.** On the reference title, no title memory is GPU-only by the console contract. The
+  generic mechanism (below) has nothing to place there, and every title page stays a host page
+  (the declared 02731 exception).
+
+## Implemented (branch `xuma/umem-conformance-study`)
+
+* **B, 2 GiB windows with seams** (8c7dc7c; umem `seams.rs`).
+  * 64 windows at fixed back-to-back addresses (WIN_SHIFT 31); start refused below a 2 GiB
+    maxBufferSize.
+  * A range over a border is answered by `locate_span` in its seam: lazy, one per border, bound to
+    the same pages. It replays the window binding book at its creation and mirrors every later
+    window bind.
+  * Seams take capture-replay addresses in their own region below the windows.
+* **The 02731 exception, checked at every start** (8c7dc7c; `os_win.rs` `probe_host_sparse`).
+  * A section page bound sparse: CPU (alias view) -> GPU, GPU -> CPU, and a remap. A failure
+    refuses the start (rule 32).
+  * The validation layer's 02731 messages are not filtered. CONTRACTS C1 names the exception.
+* **The 0x800 reading fixed** (4418b93).
+  * umem `protection.rs` decodes the word by its bits. `Kind::from_xbox_attributes` and the
+    bridge's commit by attribute follow it. 0x801 is no longer GPU memory; the title never
+    commits it.
+  * The HLE's view-space class is `NO_CPU` (label "nocpu"; xmem `no_cpu_space`), with the same
+    behaviour for every word the title uses: no CPU mapping where the CPU has no access.
+  * 0x2001 (GPU read-write, CPU none) was read as both-cached before.
+* **H, generic: GPU-only title memory in native VRAM** (4418b93; the integrator's decision with
+  the lead's delegation).
+  * A commit whose protection gives the GPU access and the CPU none goes to
+    `Memory::commit_gpu_only`. That is device-local VRAM Vulkan allocates (BAR type when present),
+    bound sparse at `bias + a`: no host import, so 02731 does not apply.
+  * No CPU view. The caller's private CPU pages are given back, and the range stays reserved
+    with no access.
+  * Booked to `Account::Chunk(Vram)` on the device-local heap (budget.rs, shared with the
+    renderer's card memory).
+  * An alias is `view_gpu_only`: the same VRAM page at another address. A remap is a decommit
+    and a commit.
+  * Our own writes go through the BAR: `write_native`, bridge `OP_WRITE_NATIVE`, xmem
+    `write_title`.
+  * A CPU view or CPU access asked over it is refused (rule 32). The console gives no way to add
+    one on the reference title: no protection change, no alias of committed memory. Moving the page
+    to a host import with its content at its queue position is not built.
+  * Not used by the reference title (above).
+
+## Measurements to run (integrator)
+
+* `umem-proto windows` and `current`: run (2026-12-12 outputs in runs/).
+* `umem-proto cost`:
+  * K1: binds into 16 GiB against 2 GiB windows.
+  * K2: one flush of 1-1024 binds, 64 KiB pages and 4 MiB extents, into a 16 GiB window, a 2 GiB
+    window, and a 2 GiB window plus its seam.
+  * K3: heap use of the 64 windows, 8 seams and a 256 MiB bind made twice.
+* umem GPU tests:
+  * `seams` (a range over a border through its seam, remap after the seam);
+  * `gpu_only` (the mechanism above);
+  * `sparse_mode`, `contracts`, `contracts_ext`, `gpu` (every harness now runs the start-up probe).
+* The render probe set (`xr-*-probe`) on the branch, and the AMD reproducer (outside the
+  repository).
+
+## Migration plan (as proposed before the decision; steps 2-4 are now implemented, above)
 
 1. **Measure first.**
    * Run `umem-proto cost` (K1).
