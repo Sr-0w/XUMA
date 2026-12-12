@@ -9985,16 +9985,20 @@ impl<'a> Lower<'a> {
         let a = self.s.m.bin(c, Bin::Mul, w0, m1);
         let b = self.s.m.bin(c, Bin::Mul, w1, m2);
         let h = self.s.m.bin(c, Bin::Xor, a, b);
-        let h = self.s.m.bin(c, Bin::LShr, h, k14);
-        let mask = k(self, PLACED_TABLE_ENTRIES - 1);
-        let first = self.s.m.bin(c, Bin::And, h, mask);
+        // (14: the table's 18 bits are the hash's top ones.)
+        let mut e = self.s.m.bin(c, Bin::LShr, h, k14);
+        let (mask, one) = (k(self, PLACED_TABLE_ENTRIES - 1), k(self, 1));
+        let step = self.s.m.bin(c, Bin::And, h, mask);
+        let step = self.s.m.bin(c, Bin::Or, step, one);
         let (k4, keys) = (k(self, 4), k(self, PLACED_KEYS));
         let none = k(self, u32::MAX);
         let mut pick = none;
-        for p in (0..PLACED_PROBES).rev() {
-            let kp = k(self, p);
-            let e = self.s.m.bin(c, Bin::Add, first, kp);
-            let e = self.s.m.bin(c, Bin::And, e, mask);
+        // (A record is in one entry only: the order of the probes does not matter.)
+        for p in 0..PLACED_PROBES {
+            if p > 0 {
+                let next = self.s.m.bin(c, Bin::Add, e, step);
+                e = self.s.m.bin(c, Bin::And, next, mask);
+            }
             let off = self.s.m.bin(c, Bin::Shl, e, k4);
             let off = self.s.m.bin(c, Bin::Add, off, keys);
             let kw = self.raw_dwords(t, off, 2);

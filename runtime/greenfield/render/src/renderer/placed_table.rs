@@ -1,5 +1,5 @@
 //! Room in the placed table (the translator's `PLACED_KEYS`): an open-addressing table the
-//! translated shaders probe [`PLACED_PROBES`] entries of, from the record's hash.
+//! translated shaders probe [`PLACED_PROBES`] scattered entries of, from the record's hash.
 //!
 //! A record whose whole probe window is taken could not enter the table and read null (20
 //! records in xr54, rule 32). The window of each occupant is its own: one of them can usually
@@ -12,8 +12,8 @@ use vkshader::emit::{placed_hash, PLACED_PROBES, PLACED_TABLE_ENTRIES};
 
 /// The entries a record's lookup probes, in order.
 pub(super) fn window(w0: u32, w1: u32) -> impl Iterator<Item = u32> {
-    let first = placed_hash(w0, w1);
-    (0..PLACED_PROBES).map(move |p| (first + p) & (PLACED_TABLE_ENTRIES - 1))
+    let (first, step) = placed_hash(w0, w1);
+    (0..PLACED_PROBES).map(move |p| first.wrapping_add(p * step) & (PLACED_TABLE_ENTRIES - 1))
 }
 
 /// The occupants a search for room looks at before it gives up.
@@ -55,64 +55,58 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
-    /// Records whose first probe is `first`, found by search.
-    fn records_at(first: u32, n: usize) -> Vec<(u32, u32)> {
-        (0u32..).map(|i| (i, 0x8000_0000)).filter(|&(a, b)| placed_hash(a, b) == first).take(n).collect()
+    /// Puts `r` in `table` as the renderer does; false when no chain of moves makes room.
+    fn put(table: &mut HashMap<u32, (u32, u32)>, r: (u32, u32)) -> bool {
+        let free = window(r.0, r.1).find(|e| !table.contains_key(e));
+        let e = match free {
+            Some(e) => e,
+            None => {
+                let Some(moves) = displace(r.0, r.1, |e| table.get(&e).copied()) else { return false };
+                for &(from, to) in &moves {
+                    let m = table.remove(&from).expect("the mover is there");
+                    assert!(window(m.0, m.1).any(|e| e == to), "a mover stays inside its own window");
+                    assert!(table.insert(to, m).is_none(), "it goes to an entry free by then");
+                }
+                moves[moves.len() - 1].0
+            }
+        };
+        assert!(window(r.0, r.1).any(|w| w == e));
+        assert!(table.insert(e, r).is_none());
+        true
     }
 
     #[test]
-    fn a_full_window_is_opened_by_moving_an_occupant_within_its_own() {
-        let mut table: HashMap<u32, (u32, u32)> = HashMap::new();
-        // Four records that hash to entries 100..104 each at its first probe, so the window of a
-        // record hashing to 100 is full; the occupant of 101 can move on to 102.. only if free:
-        // 102 and 103 are taken, 104 (its last probe) is free.
-        for (e, r) in [(100, records_at(100, 1)[0]), (101, records_at(101, 1)[0]), (102, records_at(102, 1)[0]), (103, records_at(103, 1)[0])] {
-            table.insert(e, r);
+    fn a_table_four_fifths_full_takes_every_record() {
+        // Records as a streaming title makes them: runs of page-aligned addresses, few shapes.
+        let mut table = HashMap::new();
+        let mut all = std::collections::HashSet::new();
+        let mut x = 0x1234_5678u32;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x
+        };
+        while all.len() < PLACED_TABLE_ENTRIES as usize * 4 / 5 {
+            let (base, shape, step) = (next() & !0xfff, next() % 400, [0x1000, 0x6000, 0x1_0000, 0x2_c000][next() as usize % 4]);
+            for i in 0..1 + next() % 100 {
+                let r = (base.wrapping_add(i * step), 0x8000_0000 | shape << 8 | 0xc);
+                if all.insert(r) {
+                    assert!(put(&mut table, r), "record {:#x} {:#x} at {} records", r.0, r.1, all.len());
+                }
+            }
         }
-        let new = records_at(100, 2)[1];
-        assert!(window(new.0, new.1).all(|e| table.contains_key(&e)));
-        let moves = displace(new.0, new.1, |e| table.get(&e).copied()).expect("an occupant can move");
-        assert_eq!(moves.len(), 1);
-        let (from, to) = moves[0];
-        // The first occupant with room in its own window: the one at 101 (100's window is the
-        // same full one), to 104.
-        assert_eq!((from, to), (101, 104));
-        let mover = table[&from];
-        assert!(window(mover.0, mover.1).any(|e| e == to), "the mover stays inside its own window");
+        for r in &all {
+            assert_eq!(window(r.0, r.1).filter(|e| table.get(e) == Some(r)).count(), 1, "a lookup finds its record, once");
+        }
     }
 
     #[test]
-    fn a_chain_of_moves_opens_a_window_among_full_ones() {
-        // Entries 100..107 all taken; only the occupants of 104.. reach the free ones past 106.
-        let mut table: HashMap<u32, (u32, u32)> = HashMap::new();
-        for e in 100..107 {
-            table.insert(e, records_at(e, 1)[0]);
+    fn a_window_stays_in_the_table_and_its_entries_differ() {
+        for i in 0..10_000u32 {
+            let w: Vec<u32> = window(i << 12, 0x8000_0000 | i).collect();
+            assert!(w.iter().all(|&e| e < PLACED_TABLE_ENTRIES));
+            assert!((0..w.len()).all(|a| (a + 1..w.len()).all(|b| w[a] != w[b])), "{w:?}");
         }
-        let new = records_at(100, 2)[1];
-        let moves = displace(new.0, new.1, |e| table.get(&e).copied()).expect("a chain frees an entry");
-        assert!(moves.len() > 1, "{moves:?}");
-        for (from, to) in &moves {
-            let r = table.remove(from).expect("the mover is there");
-            assert!(window(r.0, r.1).any(|e| e == *to), "every mover stays inside its own window");
-            assert!(table.insert(*to, r).is_none(), "it goes to an entry free by then");
-        }
-        assert!(window(new.0, new.1).any(|e| !table.contains_key(&e)));
-    }
-
-    #[test]
-    fn no_move_when_every_occupants_window_is_full() {
-        let mut table: HashMap<u32, (u32, u32)> = HashMap::new();
-        for e in 100..107 {
-            table.insert(e, records_at(e.min(103), 8)[(e - 100) as usize]);
-        }
-        let new = records_at(100, 9)[8];
-        assert_eq!(displace(new.0, new.1, |e| table.get(&e).copied()), None);
-    }
-
-    #[test]
-    fn a_window_wraps_at_the_tables_end() {
-        let last = PLACED_TABLE_ENTRIES - 1;
-        let r = records_at(last, 1)[0];
-        assert_eq!(window(r.0, r.1).collect::<Vec<_>>(), [last, 0, 1, 2]);
     }
 }

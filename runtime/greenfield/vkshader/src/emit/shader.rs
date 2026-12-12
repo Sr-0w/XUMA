@@ -103,9 +103,13 @@ pub const PLACED_KEYS: u32 = VIEW_SHAPES + VIEW_SHAPE_ROWS * 16;
 pub const PLACED_TABLE_ENTRIES: u32 = 1 << 18;
 /// Entries a lookup probes from the record's hash.
 pub const PLACED_PROBES: u32 = 4;
-/// The first entry a placed record's lookup probes.
-pub const fn placed_hash(w0: u32, w1: u32) -> u32 {
-    ((w0.wrapping_mul(0x9E37_79B1) ^ w1.wrapping_mul(0x85EB_CA6B)) >> 14) & (PLACED_TABLE_ENTRIES - 1)
+/// The entries a placed record's lookup probes: the first, and the step to each next one (odd).
+/// Scattered, not side by side: neighbours' windows then hardly overlap, so the host can always
+/// open a full one by moving occupants (side by side, 24 records found no room with the table a
+/// third full, xr61; scattered, none in a simulation at 84 %).
+pub const fn placed_hash(w0: u32, w1: u32) -> (u32, u32) {
+    let h = w0.wrapping_mul(0x9E37_79B1) ^ w1.wrapping_mul(0x85EB_CA6B);
+    (h >> 14, (h & (PLACED_TABLE_ENTRIES - 1)) | 1)
 }
 /// Bytes of the whole [`SLOT_STRIDES`] buffer.
 pub const SLOT_STRIDES_BYTES: u32 = PLACED_KEYS + PLACED_TABLE_ENTRIES * 16;
