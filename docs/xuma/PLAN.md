@@ -16,7 +16,12 @@
    then integrates the branches one by one.
 2. **Verify the integrated whole without the game**: CPU and GPU unit suites, the isolated Vulkan
    tests (A write -> B alias read; C4, C8, C9), VK validation on the probes.
-3. **One rebake** for the translator (v16, the converter, the audit fixes) and a warm.
+3. **One rebake** for the translator (v16, the converter, the audit fixes) and a warm. Before it,
+   rebuild the installed dxil-probe: the contract names patch 628a254dddf49480 (b341938).
+   Performance lead for later (translator-cost.md): placed lookups, by-address views and slot
+   records make over 99% of the shader growth since the old store.
+   vkback removal from the default build: the bakers (`bake-compute`, `bake-pipelines`) and the
+   warm-up still live in vkback; they move to the neutral crates first.
 4. **Resume gameplay runs.** They validate the audits (lighting, skinning, no ghosts, VRAM inside
    the budget, no device loss), then STRICT, then fidelity against the console, then 30 fps.
 
