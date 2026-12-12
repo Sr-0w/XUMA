@@ -155,8 +155,6 @@ pub(crate) mod origin {
     pub(crate) const UNCOVERED: u16 = 64;
     pub(crate) const OTHER_VIEW: u16 = 128;
     pub(crate) const OTHER: u16 = 256;
-    /// An exact write of our own (DirectStorage, HLE) reported by `title_memory_written`.
-    pub(crate) const EXACT: u16 = 512;
     /// Bytes that changed while a mapping change had the block open (a store nothing else saw).
     pub(crate) const UNWATCHED: u16 = 1024;
     /// With PUT_OFF or UNWATCHED: no fingerprint before (not mapped then, nor when the remapping
@@ -453,7 +451,8 @@ pub(crate) static PUT_OFF_SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic
 
 /// A fingerprint of the bytes of `block` now (`None`: part of it is not committed and readable).
 /// For the blocks whose first guarding was put off: equal before and after means no store landed
-/// in between.
+/// in between. The tests' view (the guards compare with exceptions: `block_print_ex`).
+#[cfg(test)]
 fn block_print(block: usize) -> Option<u64> {
     block_print_ex(block, &[])
 }

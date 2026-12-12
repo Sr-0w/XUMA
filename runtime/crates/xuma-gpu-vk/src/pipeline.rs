@@ -108,15 +108,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
 #[cfg(windows)]
 pub(crate) struct Translated {
     pub(crate) host: xuma_vkshader::emit::HostShader,
-    /// A compute program's threads in a group.
-    pub(crate) threads: Option<[u32; 3]>,
     pub(crate) used: Vec<xuma_vkshader::UsedResource>,
-    /// Whether the shader's code can store to buffer memory ([`stores`]);
-    /// true when its code is not known.
-    pub(crate) stores: bool,
-    /// Whether it stores through a view it picks from the heap by an index,
-    /// once asked (`crate::picked`).
-    pub(crate) picks: std::sync::atomic::AtomicU8,
 }
 
 #[cfg(windows)]
@@ -195,11 +187,6 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         None => Vec::new(),
     };
     let host = crate::shader_cache::host_shader(container)?;
-    let stores = programs.is_empty() || programs.iter().any(stores);
-    let threads = programs.iter().find_map(|p| match &p.io {
-        xuma_vkshader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),
-        _ => None,
-    });
     let used = programs
         .into_iter()
         .find(|p| {
@@ -210,13 +197,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    Ok(Translated {
-        host,
-        threads,
-        used,
-        stores,
-        picks: Default::default(),
-    })
+    Ok(Translated { host, used })
 }
 
 /// Whether `shaders` are a pipeline of the console's ray-tracing structure builder
@@ -246,36 +227,6 @@ pub(crate) fn is_builder(this: This) -> bool {
     !this.is_null() && pipeline(this).builder
 }
 
-
-
-/// Whether a console program can store to buffer memory: it has a buffer,
-/// typed-buffer, scalar-memory, flat or global store or atomic, or code
-/// that is not all known (an instruction of those kinds outside our table,
-/// an indirect jump, code that does not decode). Stores to textures
-/// (image instructions) and to the program's own scratch memory do not
-/// count: neither reaches a buffer's host copy. After upstream #413,
-/// which leaves scalar-memory stores out and counts image stores.
-#[cfg(windows)]
-fn stores(program: &xuma_vkshader::NativeProgram) -> bool {
-    use xuma_vkshader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
-    };
-    code.iter().any(|i| {
-        let name = i.name();
-        match i.encoding {
-            Encoding::Mubuf
-            | Encoding::Mtbuf
-            | Encoding::Smem
-            | Encoding::Flat
-            | Encoding::Global => name.is_none_or(|n| {
-                (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
-            }),
-            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
-            _ => false,
-        }
-    })
-}
 
 
 #[repr(C)]

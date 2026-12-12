@@ -497,7 +497,7 @@ impl State {
         // their corners from the vertex number) are completed by the pipeline's geometry stage.
         // In a pipeline without that stage, a rectangle with no per-vertex inputs still reads its
         // slots; one with vertex buffers does not.
-        let made_rects = !p.rects && kind == DRAW && self.topology == RECTANGLES && !p.inputs.iter().any(|e| !e.per_instance);
+        let made_rects = !p.rects && kind == DRAW && self.topology == RECTANGLES && !p.per_vertex;
         let matches_kind = match kind {
             DRAW | INDEXED => (self.topology != RECTANGLES || made_rects || p.rects) && !p.compute && !p.mesh,
             MESH => !p.compute && p.mesh,

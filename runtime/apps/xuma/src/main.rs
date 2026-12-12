@@ -228,23 +228,6 @@ fn main() -> Result<()> {
     }
 }
 
-/// `MIN-MAX` lanes per wave, or one size `N`.
-fn parse_lanes(s: &str) -> Result<(u32, u32), String> {
-    let (a, b) = s.split_once('-').unwrap_or((s, s));
-    let n = |x: &str| {
-        x.trim()
-            .parse::<u32>()
-            .ok()
-            .filter(|n| n.is_power_of_two() && (4..=128).contains(n))
-            .ok_or_else(|| format!("{x:?} is not a wave size (4 to 128, a power of two)"))
-    };
-    let (a, b) = (n(a)?, n(b)?);
-    if a > b {
-        return Err(format!("{a} is more than {b}"));
-    }
-    Ok((a, b))
-}
-
 fn show_config() -> Result<()> {
     let cfg = xuma_core::Config::load()?;
     let status = |p: &Option<PathBuf>| match p {

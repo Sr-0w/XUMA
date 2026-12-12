@@ -220,7 +220,7 @@ static STARTED: OnceLock<()> = OnceLock::new();
 fn start() {
     STARTED.get_or_init(|| {
         let mut call = Call::default();
-        call.a[0] = crate::watch::live_arm_now as usize as u64;
+        call.a[0] = crate::watch::live_arm_now as *const () as usize as u64;
         // SAFETY: as in `send`.
         unsafe { crate::bridge::call(OP_LIVE_ARM, &mut call) };
     });
