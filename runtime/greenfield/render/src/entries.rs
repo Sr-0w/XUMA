@@ -129,9 +129,18 @@ impl EntryWriter<'_> {
     /// A texture view of image `resource`: made once per distinct view (images.rs); an image not
     /// made yet is "not now", made at the view's next use.
     fn texture(&mut self, slot: u32, srv: bool, resource: u64, d: Option<&[u32; 10]>) -> bool {
-        let Some(view) = self.images.view(self.gpu, resource, srv, d) else {
-            self.stats.textures_pending += 1;
-            return false;
+        let view = match self.images.view(self.gpu, resource, srv, d) {
+            Some(crate::images::TexView::View(v)) => v,
+            // A clamp past the view's levels: the null view (written, not pending).
+            Some(crate::images::TexView::Null) => {
+                self.heap.null_view(slot);
+                self.stats.textures += 1;
+                return true;
+            }
+            None => {
+                self.stats.textures_pending += 1;
+                return false;
+            }
         };
         self.heap.image_view(self.gpu, slot, srv, view, ash::vk::ImageLayout::GENERAL);
         // The image looks at this slot when it ends (no descriptor outlives its image).

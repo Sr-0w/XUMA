@@ -1397,6 +1397,7 @@ impl Renderer {
         self.views.sweep(done.saturating_sub(64), done, &mut w);
         self.images.set_submitted(self.serial);
         self.images.completed(&self.g, done);
+        { let s = self.images.take_unshown_inline(); self.views.forget_slots(&s, self.serial); }
         self.entries_lost();
         self.fills.completed(&self.g, done);
     }
