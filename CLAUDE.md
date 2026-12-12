@@ -69,6 +69,30 @@ The lead sets the goal and the principles. Within them, the agent owns the techn
 * ask the lead only when a decision is really theirs: a principle at stake, an outward-facing or
   irreversible action, or a trade-off the principles do not settle.
 
+## Why the renderer was rewritten (lead, 2026-12-11/12)
+
+xuma-render (`runtime/greenfield/render`, [render-core.md](docs/xuma/render-core.md)) replaces
+the old renderer, vkback. The reason is measured: at the boat (vk452), vkback's renderer thread
+took about 58 ms of a 57 ms frame:
+* about 238,000 descriptor slot reads per frame, each through a per-slot state machine: 15 ms;
+* lists recorded one after the other: 21 ms;
+* submission: 10 ms; RT planning: 4.5 ms.
+
+A comparison layer on the same frame makes each view once, does nothing per slot and records
+lists in parallel: about 26 ms of GPU time. The four design rules that follow are permanent, and
+every change and every port from vkback is checked against them:
+1. no allocation per draw;
+2. nothing resolved again that did not change: a view is made once per entry change or content,
+   never per slot or per draw;
+3. no global lock on the workers' critical path;
+4. synchronisation from real dependencies: exact barriers; a title wait is a GPU-side wait,
+   never a CPU hold released at a present; sparse binds ordered by range, not by a global
+   dependency.
+
+What vkback optimised to make its slot mirror, per-frame descriptor rewrites or present holds
+cheaper is obsolete, not missing. vkback stays a functional reference (it shows the title
+correctly) until parity is validated, then it is deleted with its specific dependencies.
+
 ## Method
 
 * **Measure, then decide.** CPU and GPU profiles (the run's profile line, `gpuprof`), synthetic
