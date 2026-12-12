@@ -63,9 +63,9 @@ pub(super) struct AliasStats {
     pub records: u64,
     pub views_made: u64,
     pub ended: u64,
-    /// Rule 32: a placed view of another shape over a texture object the GPU writes (made from
-    /// title memory, which does not hold what the GPU wrote), and an alias view that could not
-    /// be made (the record reads null).
+    /// A placed view of another shape over a texture object the GPU writes: made from title
+    /// memory, into which the written texture is then written back (back.rs). Rule 32: an alias
+    /// view that could not be made (the record reads null).
     pub mismatched: u64,
     pub not_made: u64,
     /// A placed view of another shape over a *placed* texture the GPU writes: the title may have
@@ -160,6 +160,7 @@ impl Renderer {
 
     /// Texture `id` went: the records that showed it leave the placed table.
     pub(super) fn written_gone(&mut self, id: u64) {
+        self.back_gone(id);
         self.aliases.forget(id);
         self.alias_end(id);
     }
@@ -187,12 +188,15 @@ impl Renderer {
             Over::Nothing => return false,
             Over::Mismatch(id) if id & super::placed::PLACED_ID != 0 => {
                 self.aliases.stats.mismatched_placed += 1;
+                self.back_reader(id);
                 return false;
             }
             Over::Mismatch(id) => {
                 self.aliases.stats.mismatched += 1;
                 let images = &self.images;
                 self.aliases.first_mismatch.get_or_insert_with(|| format!("view at {address:#x} {rd:?} over texture {id:#x} {:?}", images.get(id).map(|i| i.info.desc)));
+                // Its texture is made from title memory: the written texture is kept there (back.rs).
+                self.back_reader(id);
                 return false;
             }
             Over::Alias(id) => id,

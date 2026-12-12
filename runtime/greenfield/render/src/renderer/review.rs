@@ -137,8 +137,9 @@ impl Renderer {
     /// A line (with its leading newline) of the review's counters and first examples.
     pub(super) fn review_line(&self) -> String {
         format!(
-            "\nxuma-render review: {:?} | first image error: {} | views over written textures {:?} first mismatch: {:?} first not made: {:?}",
+            "\nxuma-render review: {:?} | write-backs {:?} | first image error: {} | views over written textures {:?} first mismatch: {:?} first not made: {:?}",
             self.review,
+            self.back.stats,
             self.first_image_error.as_deref().unwrap_or("none"),
             self.aliases.stats,
             self.aliases.first_mismatch,

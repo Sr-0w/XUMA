@@ -1,0 +1,211 @@
+//! When a GPU-written texture is written back into its title memory (the mechanism:
+//! writeback.rs; docs/xuma/render-review.md W1).
+//!
+//! Not every frame and not every texture: only a texture something is **known** to read through
+//! its title memory, and only after work that may have written it.
+//!
+//! * **Readers (facts).** A placed view of another shape at the address of a written texture
+//!   (alias.rs `Over::Mismatch`): its texture is a copy made from that title memory, so the
+//!   memory must hold what the GPU wrote. The written texture is a *read* texture from then
+//!   until it goes.
+//! * **Writes (facts).** The title's own calls in a list say what the list may write: a barrier
+//!   that takes a texture out of or into a writable state, an unordered-access barrier, a
+//!   barrier group naming it, a copy or resolve into it, a target record. Only lists of
+//!   submissions made while a read texture exists are looked at.
+//! * **Then.** After a submission whose lists may have written a read texture, the texture is
+//!   written back in a submission of its own right behind it, and the write is told to the
+//!   derived registry at the renderer's position: the copies made from those bytes are filled
+//!   again before later work (C8.7), by the registry's own rule.
+//!
+//! Not done here: a CPU read of such memory (no fact tells it: reads are not guarded) and the
+//! synchronisation before a CPU store (`SYNC`, answered "nothing written back" and counted,
+//! review.rs): both need the written copies in the registry by page, listed in the review doc.
+
+use std::collections::HashSet;
+
+use frame::d3d::{GroupBarrier, ResBarrier, TexLocKind};
+use frame::decode::{self, Call};
+use vicrec::Entry;
+
+use super::Renderer;
+
+/// `D3D12_RESOURCE_STATES` a texture is written in: render target, unordered access, depth
+/// write, copy destination, resolve destination.
+const WRITABLE: u32 = 0x4 | 0x8 | 0x10 | 0x400 | 0x1000;
+
+#[derive(Default)]
+pub(super) struct Back {
+    mech: Option<crate::writeback::Writebacks>,
+    /// Written textures read through their title memory.
+    readers: HashSet<u64>,
+    /// Of those: the ones work submitted since their last write-back may have written.
+    ahead: HashSet<u64>,
+    pub(super) stats: BackStats,
+    scratch: Vec<u64>,
+}
+
+#[derive(Default, Debug, Clone, Copy)]
+pub(super) struct BackStats {
+    /// Written textures read through title memory (now), write-back submissions, textures in them.
+    pub readers: u64,
+    pub submissions: u64,
+    pub textures: u64,
+    /// Rule 32: a read texture that could not be written back (depth, no image, refused shape).
+    pub not_written_back: u64,
+}
+
+/// The textures a list call may write, by what the call itself says (appended to `out`).
+pub(super) fn written_by(call: &Call<'_>, out: &mut Vec<u64>) {
+    match call {
+        Call::Barrier(list) => {
+            for b in list {
+                match *b {
+                    ResBarrier::Transition { resource, before, after, .. } if (before | after) & WRITABLE != 0 => out.push(resource),
+                    ResBarrier::Uav { resource } => out.push(resource),
+                    _ => {}
+                }
+            }
+        }
+        Call::BarrierGroupsFull { groups } => {
+            for g in groups {
+                for b in &g.barriers {
+                    if let GroupBarrier::Texture { resource, .. } = *b {
+                        out.push(resource);
+                    }
+                }
+            }
+        }
+        Call::CopyTextureRegion { dst: Some(d), .. } if matches!(d.what, TexLocKind::Subresource(_)) => out.push(d.resource),
+        Call::CopyResource { dst, .. } | Call::Resolve { dst, .. } => out.push(*dst),
+        _ => {}
+    }
+}
+
+impl Renderer {
+    /// A placed view of another shape reads written texture `id` through its title memory: it is
+    /// a read texture from now on, and is written back at once (what was drawn into it so far is
+    /// not known to be in title memory).
+    pub(super) fn back_reader(&mut self, id: u64) {
+        if self.back.readers.insert(id) {
+            self.back.stats.readers = self.back.readers.len() as u64;
+            self.back.ahead.insert(id);
+            self.write_back_ahead();
+        }
+    }
+
+    pub(super) fn back_gone(&mut self, id: u64) {
+        if self.back.readers.remove(&id) {
+            self.back.ahead.remove(&id);
+            self.back.stats.readers = self.back.readers.len() as u64;
+        }
+    }
+
+    /// Before a list is built: the read textures it may write (nothing is looked at while no
+    /// texture is read through title memory).
+    pub(super) fn back_note_list(&mut self, list_id: u64, list: &crate::stream::ListRec) {
+        if self.back.readers.is_empty() {
+            return;
+        }
+        let mut ids = std::mem::take(&mut self.back.scratch);
+        ids.clear();
+        for c in &list.calls {
+            let e = c.entry;
+            if e == Entry::Barrier as u16 || e == Entry::BarrierGroupsFull as u16 || e == Entry::CopyTextureRegion as u16 || e == Entry::CopyResource as u16 || e == Entry::Resolve as u16 {
+                if let Ok(rec) = decode::decode_call(e, list_id, list.args(c)) {
+                    written_by(&rec.call, &mut ids);
+                }
+            }
+        }
+        ids.extend(list.targets.iter().map(|(_, r)| r.resource));
+        for id in ids.drain(..) {
+            if self.back.readers.contains(&id) {
+                self.back.ahead.insert(id);
+            }
+        }
+        self.back.scratch = ids;
+    }
+
+    /// After a submission: the read textures it may have written are written back, in a
+    /// submission of its own behind everything submitted so far.
+    pub(super) fn write_back_ahead(&mut self) {
+        if self.back.ahead.is_empty() {
+            return;
+        }
+        let ids: Vec<u64> = self.back.ahead.drain().collect();
+        if self.back.mech.is_none() {
+            match crate::writeback::Writebacks::new(&self.g) {
+                Ok(m) => self.back.mech = Some(m),
+                Err(_) => {
+                    self.back.stats.not_written_back += ids.len() as u64;
+                    return;
+                }
+            }
+        }
+        let value = self.serial + 1;
+        self.g.mem.reader_reserve(value);
+        // SAFETY: a timeline query on a live semaphore.
+        let done = unsafe { self.g.dev.get_semaphore_counter_value(self.timeline) }.unwrap_or(0);
+        let mut tape = self.tapes.take();
+        let mut wrote: Vec<(u64, u64)> = Vec::new();
+        let mech = self.back.mech.as_mut().expect("made above");
+        mech.completed(&self.g, done);
+        for id in ids {
+            let ok = match self.images.get(id) {
+                Some(img) if !img.depth && img.base == 0 => match img.info.address.filter(|&a| a != 0) {
+                    Some(address) => {
+                        let ok = mech.record(&self.g, &mut tape, img.image, &img.info, address, value);
+                        if ok {
+                            wrote.push((address, img.info.tiled_bytes.unwrap_or(0).max(1)));
+                        }
+                        ok
+                    }
+                    None => false,
+                },
+                _ => false,
+            };
+            if ok {
+                self.back.stats.textures += 1;
+            } else {
+                self.back.stats.not_written_back += 1;
+            }
+        }
+        if wrote.is_empty() {
+            self.tapes.give(tape);
+            return;
+        }
+        let n = wrote.len();
+        self.submit(tape, Vec::new(), value, format!("write-back of {n} GPU-written textures into title memory"));
+        if self.serial == value {
+            self.back.stats.submissions += 1;
+            // The renderer's own write into title memory, at its position: the copies made from
+            // those bytes are filled again before later work (C8.7).
+            umem::derived::wrote_all_at(&wrote, self.position, umem::derived::Writer::Gpu);
+            self.counts.gpu_writes += n as u64;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lists_calls_say_what_it_may_write() {
+        let mut out = Vec::new();
+        // Out of the render target state, into unordered access, a UAV barrier: written.
+        written_by(&Call::Barrier(vec![
+            ResBarrier::Transition { resource: 1, subresource: 0, before: 0x4, after: 0x80, flags: 0 },
+            ResBarrier::Transition { resource: 2, subresource: 0, before: 0x80, after: 0x8, flags: 0 },
+            ResBarrier::Uav { resource: 3 },
+            // Between two read states: not written.
+            ResBarrier::Transition { resource: 4, subresource: 0, before: 0x80, after: 0x40, flags: 0 },
+            ResBarrier::Aliasing { before: 5, after: 6 },
+        ]), &mut out);
+        assert_eq!(out, [1, 2, 3]);
+        out.clear();
+        written_by(&Call::CopyResource { dst: 7, src: 8 }, &mut out);
+        written_by(&Call::Resolve { dst: 9, dst_sub: 0, src: 10, src_sub: 0, format: 28 }, &mut out);
+        written_by(&Call::Draw { vertex_count: 3, instance_count: 1, start_vertex: 0, start_instance: 0 }, &mut out);
+        assert_eq!(out, [7, 9]);
+    }
+}

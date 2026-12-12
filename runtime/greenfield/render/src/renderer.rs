@@ -26,6 +26,7 @@ use crate::fill::Fills;
 use crate::front::{Catalog, PipelineEntry, TargetInfo};
 
 mod alias;
+mod back;
 mod census;
 mod diag;
 mod copies;
@@ -211,6 +212,8 @@ pub struct Renderer {
     placed: placed::Placed,
     /// Placed views over textures the GPU writes (renderer/alias.rs).
     aliases: alias::Aliases,
+    /// Write-backs of GPU-written textures read through their title memory (renderer/back.rs).
+    back: back::Back,
     /// The census of placed records in the shader-visible view heaps (renderer/census.rs).
     census: census::Census,
     /// The diagnostics control channel (`XUMA_DEBUG_DIR/ctl`, xuma-debug).
@@ -384,6 +387,7 @@ impl Renderer {
             dumper: crate::dump::Dumper::from_env(),
             placed: placed::Placed::default(),
             aliases: alias::Aliases::default(),
+            back: back::Back::default(),
             census: census::Census::default(),
             control: xuma_debug::control::Control::from_env(),
             fill_prints: FxMap::default(),
@@ -872,6 +876,7 @@ impl Renderer {
 
     /// Before a list is built: its pipelines made, its targets' views made (the build only reads).
     fn prepare(&mut self, list: &crate::stream::ListRec) {
+        self.back_note_list(0, list);
         if self.dumper.is_some() {
             self.dump_note_list(list);
         }
@@ -950,6 +955,8 @@ impl Renderer {
     fn submit_parts(&mut self, parts: &[(u64, &crate::stream::ListRec, std::ops::Range<usize>)], sent: &[u64]) {
         let t0 = std::time::Instant::now();
         self.submit_parts_inner(parts, sent);
+        // Read textures the submission may have written go back into title memory (back.rs).
+        self.write_back_ahead();
         self.counts.submit_us += t0.elapsed().as_micros() as u64;
         // SAFETY: a timeline query on a live semaphore.
         let done = unsafe { self.g.dev.get_semaphore_counter_value(self.timeline) }.unwrap_or(0);
@@ -1415,7 +1422,7 @@ impl Renderer {
             ("sampler_heaps_beyond_the_one_mirrored", self.review.sampler_heaps_concurrent),
             ("placed_views_not_made", self.placed.stats.not_made),
             ("placed_table_full", self.placed.stats.table_full),
-            ("placed_views_over_written_mismatched", self.aliases.stats.mismatched),
+            ("written_textures_not_written_back", self.back.stats.not_written_back),
             ("placed_alias_views_not_made", self.aliases.stats.not_made),
         ]
     }
