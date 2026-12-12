@@ -37,6 +37,7 @@ mod placed;
 mod placed_table;
 mod probe_frame;
 mod review;
+mod room;
 mod targets;
 use crate::gpu::Gpu;
 use crate::heap::{Heap, RAW_TWIN, VIEWS_AT};
@@ -120,6 +121,10 @@ pub struct Counts {
     pub textures_aliased: u64,
     /// Title memory ranges the renderer's copies wrote, told to the derived registry.
     pub gpu_writes: u64,
+    /// The title's own GPU stores into title memory (C9.5, stores.rs): ranges told, and what could
+    /// not be turned into bytes.
+    pub title_stores: u64,
+    pub stores: crate::stores::StoreCounts,
     pub buffers_over_textures: u64,
     pub pipeline_wait_us: u64,
 }
@@ -144,6 +149,8 @@ pub struct Tables {
     tables: u64,
     /// This Execute's RT records by (list position, RT call ordinal), planned by the front.
     rt: FxMap<(u32, u32), crate::rt::RtRecord>,
+    /// Colour twins of depth textures viewed for unordered access (twin.rs).
+    twins: FxMap<u64, crate::twin::Twin>,
 }
 
 pub struct Renderer {
@@ -222,6 +229,7 @@ pub struct Renderer {
     coherence: coherence::Coherence,
     /// Write-backs of GPU-written textures read through their title memory (renderer/back.rs).
     back: back::Back,
+    room_stats: room::RoomStats,
     /// The census of placed records in the shader-visible view heaps (renderer/census.rs).
     census: census::Census,
     /// The diagnostics control channel (`XUMA_DEBUG_DIR/ctl`, xuma-debug).
@@ -270,12 +278,12 @@ impl Renderer {
         // Decided before any pipeline or image is made (images.rs).
         crate::images::alpha8_native(&g);
         let heap = Arc::new(Heap::new(&g)?);
-        let lim = SamplerLimits { max_aniso: g.limits.max_sampler_anisotropy, max_bias: g.limits.max_sampler_lod_bias, custom_border: true };
+        let lim = SamplerLimits::of(&g);
         for l in crate::pipelines::claim_cache(&g, contract)? {
             eprintln!("xuma-render: {l}");
         }
         let pipes = Pipelines::new(&g.dev, heap.sets, lim)?;
-        let mut fills = Fills::new(&g)?;
+        let fills = Fills::new(&g)?;
         // Pipeline builds: the cores the workers leave. A draw never waits for its pipeline in a
         // later Execute: the Execute that needs it waits here (`wait_pipelines`).
         let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(2).max(2);
@@ -312,8 +320,6 @@ impl Renderer {
         // umem's unbinds wait for the reader timeline at the last value submitted (the contract
         // every reader of title memory keeps): this timeline is the reader.
         mem.set_reader_timeline(timeline);
-        // The fills' staging ring waits on it at its bound (fill.rs).
-        fills.set_timeline(timeline);
         mem.reader_reserve(1);
         // It publishes completed frames: the title's Present is paced on them (C6), freed view-table
         // entries wait for them (C4).
@@ -338,6 +344,7 @@ impl Renderer {
             zero: zero.addr,
             tables: heap.tables.addr,
             rt: FxMap::default(),
+            twins: FxMap::default(),
         };
         // Hardware RT: the top-level table at set 0 binding 7 (entry 0 the empty top level).
         let rt = crate::rt::Rt::new(&g, &heap)?;
@@ -414,6 +421,7 @@ impl Renderer {
             aliases: alias::Aliases::default(),
             coherence: coherence::Coherence::new(),
             back: back::Back::default(),
+            room_stats: room::RoomStats::default(),
             census: census::Census::default(),
             control: xuma_debug::control::Control::from_env(),
             pixprobe: Default::default(),
@@ -472,6 +480,7 @@ impl Renderer {
                     .map(|c| (frame::rd::u64_at(c, 0) & ((1 << 48) - 1), frame::rd::u64_at(c, 8)))
                     .collect();
                 umem::derived::wrote_all_at(&r, seq, umem::derived::Writer::TitlePage);
+                self.probe_written(&r, seq);
                 self.counts.written += r.len() as u64;
                 self.poll_held();
             }
@@ -501,7 +510,7 @@ impl Renderer {
                     // A shader-visible sampler heap (flag 1): the shaders index its slots.
                     if kind == 1 && frame::rd::u32_at(d, 8) & 1 != 0 {
                         self.review.sampler_heap_made(made);
-                        self.sampler_heap = Some((start, (frame::rd::u32_at(d, 4) as usize).min(crate::heap::SAMPLERS as usize)));
+                        self.sampler_heap = Some((start, crate::sampler::heap_slots(frame::rd::u32_at(d, 4))));
                         self.sampler_words.iter_mut().for_each(|w| *w = [0; 3]);
                     }
                 }
@@ -594,6 +603,7 @@ impl Renderer {
         // (`Images::declare`; renderer/copies.rs `adopt_named`), not here.
         let lazy = base == 0 && matches!(info.key, frame::texture::TexKey::Object(_)) && matches!(info.source, frame::texture::Source::TitleMemory { .. }) && d.flags & 7 == 0;
         if lazy {
+            self.copy_noted(id, &d, address, base);
             self.images.declare(id, info, base);
             return;
         }
@@ -638,7 +648,7 @@ impl Renderer {
             let s = match self.samplers.get(&key) {
                 Some(&s) => s,
                 None => {
-                    let lim = SamplerLimits { max_aniso: self.g.limits.max_sampler_anisotropy, max_bias: self.g.limits.max_sampler_lod_bias, custom_border: true };
+                    let lim = SamplerLimits::of(&self.g);
                     match crate::sampler::make(&self.g.dev, &crate::sampler::state(&desc, &lim)) {
                         Ok(s) => {
                             self.samplers.insert(key, s);
@@ -822,6 +832,7 @@ impl Renderer {
                     threads: [1, 1, 1],
                     wave: None,
                     inputs: Vec::new(),
+                    stores: crate::stores::StoreSet::none(),
                 }),
                 // Without it the rectangle would be half a rectangle: not drawn, and named.
                 _ => {
@@ -936,8 +947,10 @@ impl Renderer {
     /// Plans the RT builds and copies of the list at position `pos` (front thread, list order:
     /// the identity map moves as the title's calls do).
     fn plan_rt(&mut self, pos: u32, list_id: u64, list: &crate::stream::ListRec, range: std::ops::Range<usize>, sent: u64) {
-        let Some(rt) = self.rt.as_mut() else { return };
-        let bias = self.g.mem.device_bias();
+        // (RT taken out of `self` while it plans: its allocations ask the reclaimer, `Renderer::room`.)
+        let Some(mut rt) = self.rt.take() else { return };
+        let g = self.g.clone();
+        let bias = g.mem.device_bias();
         let mut ordinal = 0u32;
         for (k, c) in list.calls.iter().enumerate() {
             if c.entry != Entry::HwRtBuild as u16 && c.entry != Entry::HwRtCopy as u16 {
@@ -948,17 +961,20 @@ impl Renderer {
                 ordinal += 1;
                 continue;
             }
+            let position = self.position;
+            let mut room = |k, n| self.room(k, n);
+            let mut sp = crate::rt::Space { g: &g, room: &mut room };
             let rec = match decode::decode_call(c.entry, list_id, list.args(c)) {
                 Ok(r) => match r.call {
                     Call::HwRtBuild(bytes) => match frame::hwrt::parse_builds(bytes) {
-                        Ok(builds) => rt.plan_build(&self.g, &builds, bias, self.position, sent),
+                        Ok(builds) => rt.plan_build(&mut sp, &builds, bias, position, sent),
                         Err(e) => {
                             rt.stats.builds_failed += 1;
                             rt.first_error.get_or_insert(format!("build record: {e}"));
                             crate::rt::RtRecord::default()
                         }
                     },
-                    Call::HwRtCopy { dest, src, mode } => rt.plan_copy(&self.g, dest, src, mode, self.position),
+                    Call::HwRtCopy { dest, src, mode } => rt.plan_copy(&mut sp, dest, src, mode, position),
                     _ => crate::rt::RtRecord::default(),
                 },
                 Err(_) => crate::rt::RtRecord::default(),
@@ -966,6 +982,7 @@ impl Renderer {
             self.t.rt.insert((pos, ordinal), rec);
             ordinal += 1;
         }
+        self.rt = Some(rt);
     }
 
     /// Whether `[a, a + n)` overlaps a live texture's title memory other than `id`'s.
@@ -977,9 +994,11 @@ impl Renderer {
     /// Builds and submits `parts` (list, recording, calls) as one submission.
     /// Submits `parts` (list, recording, calls) in order as one submission; `sent[i]`: the
     /// position of the title's stream part `i` was sent at (its Execute).
-    fn submit_parts(&mut self, parts: &[(u64, &crate::stream::ListRec, std::ops::Range<usize>)], sent: &[u64]) {
+    /// `ordered[i]`: part `i` starts behind everything submitted before it (the first run of a
+    /// queue after a fence Wait, `sched::Run::ordered`).
+    fn submit_parts(&mut self, parts: &[(u64, &crate::stream::ListRec, std::ops::Range<usize>)], sent: &[u64], ordered: &[bool]) {
         let t0 = std::time::Instant::now();
-        self.submit_parts_inner(parts, sent);
+        self.submit_parts_inner(parts, sent, ordered);
         // Read textures the submission may have written go back into title memory (back.rs).
         self.write_back_ahead();
         self.counts.submit_us += t0.elapsed().as_micros() as u64;
@@ -989,7 +1008,7 @@ impl Renderer {
         self.counts.gpu_behind_max = self.counts.gpu_behind_max.max(self.counts.gpu_behind_last);
     }
 
-    fn submit_parts_inner(&mut self, parts: &[(u64, &crate::stream::ListRec, std::ops::Range<usize>)], sent: &[u64]) {
+    fn submit_parts_inner(&mut self, parts: &[(u64, &crate::stream::ListRec, std::ops::Range<usize>)], sent: &[u64], ordered: &[bool]) {
         let t_setup = std::time::Instant::now();
         self.take_made();
         // The textures made when views named them since the last Execute; then those the
@@ -1025,8 +1044,12 @@ impl Renderer {
         // Setup: the empty top level once, the top levels forgotten pointed at it; new images to
         // GENERAL, then their fills.
         let mut setup = self.tapes.take();
-        if let Some(rt) = self.rt.as_mut() {
-            let mut rec = match rt.start(&self.g) {
+        // (RT taken out of `self` while it plans: its allocations ask the reclaimer, `Renderer::room`.)
+        if let Some(mut rt) = self.rt.take() {
+            let g = self.g.clone();
+            let mut room = |k, n| self.room(k, n);
+            let mut sp = crate::rt::Space { g: &g, room: &mut room };
+            let mut rec = match rt.start(&mut sp) {
                 Some(Ok(r)) => r,
                 Some(Err(e)) => {
                     rt.first_error.get_or_insert(e);
@@ -1036,12 +1059,13 @@ impl Renderer {
             };
             // Entries of top levels forgotten, then the front's own compactions, before any list.
             rec.table.append(&mut rt.pending_table);
-            let own = rt.maintenance(&self.g);
+            let own = rt.maintenance(&mut sp);
             rec.compactions.extend(own.compactions);
             if !rec.is_empty() {
                 setup.rt.push(rec);
                 setup.op(crate::tape::Op::Rt(0));
             }
+            self.rt = Some(rt);
         }
         // The copies made since the last Execute: registered and guarded before their fills.
         self.settle_copies();
@@ -1050,13 +1074,14 @@ impl Renderer {
         self.reach();
         for id in std::mem::take(&mut self.refill) {
             if let Some(i) = self.images.get(id) {
-                { let t_fill = std::time::Instant::now(); self.fills.fill(&self.g, &mut setup, i, value); self.counts.fill_us += t_fill.elapsed().as_micros() as u64; }
-            }
+                { let t_fill = std::time::Instant::now(); if self.fills.refill_owed(&self.g, &mut setup, id, i, value) == crate::fill::Filled::Later { self.refill.push(id); } self.counts.fill_us += t_fill.elapsed().as_micros() as u64; }
+            } else { self.fills.forget(id); }
             self.print_fill(id);
             if xuma_debug::on(xuma_debug::Cat::Fill) {
                 xuma_debug::record(xuma_debug::Cat::Fill, "refill", id, value, 0);
             }
         }
+        self.fills.flush(&mut setup);
         // The lists built and recorded on the workers (the front works too), in parallel.
         let refs: Vec<(u64, &crate::stream::ListRec, std::ops::Range<usize>)> = parts.to_vec();
         let n = refs.len();
@@ -1064,7 +1089,7 @@ impl Renderer {
         // SAFETY: a timeline query on a live semaphore.
         let done = unsafe { self.g.dev.get_semaphore_counter_value(self.timeline) }.unwrap_or(0);
         // SAFETY: the tables and the recordings are not changed before `run` returns.
-        let job = Arc::new(unsafe { crate::parallel::ListJob::new(self.g.clone(), self.mesh.clone(), self.rt.as_ref().map(crate::rt::Rt::ctx), self.crumbs.clone(), self.heap.bindings(), &self.t, refs, sent.to_vec(), tapes, value, done) }.with_probe(self.probe_cfg()));
+        let job = Arc::new(unsafe { crate::parallel::ListJob::new(self.g.clone(), self.mesh.clone(), self.rt.as_ref().map(crate::rt::Rt::ctx), self.crumbs.clone(), self.heap.bindings(), &self.t, refs, sent.to_vec(), tapes, value, done) }.with_probe(self.probe_cfg()).with_ordered(ordered.to_vec()));
         self.counts.setup_us += t_setup.elapsed().as_micros() as u64;
         let t_rec = std::time::Instant::now();
         let built = match self.workers.run(job, n, &mut self.front_worker) {
@@ -1093,6 +1118,7 @@ impl Renderer {
                 umem::derived::wrote_all_at(&b.gpu_writes, self.position, umem::derived::Writer::Gpu);
                 self.counts.gpu_writes += b.gpu_writes.len() as u64;
             }
+            self.title_stores_told(b.title_stores, &b.store_records, &b.store_counts);
             if b.cb != vk::CommandBuffer::null() {
                 cbs.push(b.cb);
             }
@@ -1247,6 +1273,7 @@ impl Renderer {
         self.debug_at_present();
         self.placed_census();
         self.placed_pressure();
+        self.keep_room();
         if self.dumper.as_ref().is_some_and(|d| d.due()) {
             self.audit_textures();
             self.dump_pick_textures();
@@ -1392,8 +1419,10 @@ impl Renderer {
         // destroyed (docs/xuma/resource-lifetime.md).
         let mut w = EntryWriter { gpu: &self.g, heap: &self.heap, res: &self.t.res, images: &mut self.images, bias: self.g.mem.device_bias(), align: 4, stats: &mut self.entry_stats };
         self.views.sweep(done.saturating_sub(64), done, &mut w);
+        self.placed_completed(done);
         self.images.set_submitted(self.serial);
         self.images.completed(&self.g, done);
+        { let s = self.images.take_unshown_inline(); self.views.forget_slots(&s, self.serial); }
         self.entries_lost();
         self.fills.completed(&self.g, done);
     }
@@ -1437,7 +1466,7 @@ impl Renderer {
             // View-table entries whose view is not made now (their resource is missing or its
             // image failed): a state. The attempts (`textures_pending`, `resource_missing` in the
             // entry counters) also count views made later, and sampler entries are served by the
-            // sampler heap's sync (`samplers_pending` counted every one of them): as sums in
+            // sampler heap's sync (`sampler_entries` counts every one of them): as sums in
             // this list they could never return to zero.
             ("view_entries_waiting_now", self.views.pending_entries().count() as u64),
             ("images_refused_format", i.refused_format),
@@ -1452,7 +1481,6 @@ impl Renderer {
             ("ops_unknown_pipeline", l.unknown_pipeline),
             ("ops_unknown_buffer", l.unknown_buffer),
             ("list_calls_pending", l.other_pending),
-            ("label_stamps_pending", l.label_stamps_pending),
             ("value_waits_unreadable", self.sched.census.unreadable),
             ("value_waits_given_up", self.sched.census.given_up),
             // C0: pages of sent work the title changed before the work was recorded (rule 32).
@@ -1531,6 +1559,9 @@ impl Catalog for Tables {
     }
     fn rt_record(&self, list: u32, ordinal: u32) -> Option<&crate::rt::RtRecord> {
         self.rt.get(&(list, ordinal))
+    }
+    fn twin(&self, id: u64) -> Option<&crate::twin::Twin> {
+        self.twins.get(&id)
     }
 }
 

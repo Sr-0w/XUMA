@@ -488,8 +488,11 @@ pub(crate) extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u
     changed(this);
 }
 
-/// `DriverHintX(feature, value)`: no hints for the host.
-extern "system" fn driver_hint(_: This, _feature: u64, _value: u64) -> u64 {
+/// `DriverHintX(feature, value)`: recorded (the no-sync clear and copy modes change what the
+/// renderer synchronises); nothing for this layer.
+extern "system" fn driver_hint(_this: This, _feature: u64, _value: u64) -> u64 {
+    #[cfg(all(windows, feature = "vklive"))]
+    crate::record::call!(crate::record::Entry::DriverHint, _this, _feature, _value);
     0
 }
 
@@ -555,12 +558,14 @@ pub(crate) extern "system" fn sync(this: This, flags: u32, control: u32, address
     changed(this);
 }
 
-/// Reset with console flags `(allocator, pipeline, flags)`; the flags only
-/// tune the console's command memory.
+/// Reset with console flags `(allocator, pipeline, flags)` (`D3D12XBOX_COMMAND_LIST_RESET_FLAGS`:
+/// 2 and 4 put the list in the no-sync clear and copy modes). Recorded after the plain reset it
+/// makes, so the list's recording holds the flags.
 pub(crate) extern "system" fn reset_x(this: This, allocator: This, pipeline: This, _flags: u32) -> HRESULT {
+    let r = reset(this, allocator, pipeline);
     #[cfg(all(windows, feature = "vklive"))]
     crate::record::call!(crate::record::Entry::ListResetX, this, allocator, pipeline, _flags);
-    reset(this, allocator, pipeline)
+    r
 }
 
 /// Draw state that decides no slot read (root signatures: the pipeline's translation says what
@@ -933,12 +938,13 @@ pub(crate) fn take_counts() -> (u64, u64) {
     (DRAWS.swap(0, Relaxed), DISPATCHES.swap(0, Relaxed))
 }
 
-/// GPU waits for a memory value: the list's commands after it run when the 32 or 64 bits at
-/// `address` compare as asked with `reference` (vkback waits).
-pub(crate) extern "system" fn wait_value(this: This, address: u64, comparison: u32, reference: u64) {
+/// GPU waits for a memory value: the list's commands after it run when the 32 bits at `address`,
+/// masked by `mask` (bitwise and), compare as asked with `reference` (`Wait32BitValueX(address,
+/// comparison, reference, mask, flags)`; the flags choose the engine that waits).
+pub(crate) extern "system" fn wait_value(this: This, address: u64, comparison: u32, reference: u32, mask: u32, _flags: u32) {
     #[cfg(all(windows, feature = "vklive"))]
-    crate::record::call!(crate::record::Entry::WaitValue, this, address, comparison, reference);
-    let _ = (this, address, comparison, reference);
+    crate::record::call!(crate::record::Entry::WaitValue, this, address, comparison, u64::from(reference), mask);
+    let _ = (this, address, comparison, reference, mask);
 }
 pub(crate) extern "system" fn wait_value64(this: This, address: u64, comparison: u32, reference: u64) {
     #[cfg(all(windows, feature = "vklive"))]

@@ -1,0 +1,201 @@
+# Audit: memory coherence (umem, derived, binds, budget, pagesync; render's copies, aliases, write-backs, images, heap, retire, arena)
+
+Branch `xuma/audit-memory`, 2026-12-12. Scope (lead's correction): the completeness of xuma-render
+and its wiring to umem, the ledger and the derived registry; vkback is the functional reference,
+never the architectural one. Each row: the console input, where xuma-render receives it, what
+executes it, status, evidence, fix, test.
+
+Status words: **complete**, **incomplete**, **missing**, **not wired**, **violates** (invariant).
+
+## Matrix
+
+| # | Console input | Received | Executed on Vulkan | Status | Evidence | Fix | Test |
+|---|---|---|---|---|---|---|---|
+| M1 | Unordered views of a depth-stencil texture's planes (UAV `PlaneSlice`; R16 of a D16 plane, R8_UINT of the stencil plane): the tiled lighting's class buffer | `Images::view` from view-table entries and placed records | Colour twin per plane, made with the first such view; copies at the title's barriers into and out of unordered access (`twin.rs`), exact stages | **complete** (was: storage view on an image without STORAGE usage, the stores lost: the lighting tiles of xr77) | E1: formats 118/119/120 and the plane index of the 2D unordered view (API contract); the ISA of a title program writing both planes through two unordered views (stencil read as green, dmask 0x2); xr77 traces of the 119/120 views | 94b0bf6, 91ead9e | twin.rs unit tests; images `unordered_views_of_a_depth_texture_go_to_its_twin`; **GPU: xr-twin-probe passed (420827c)** |
+| M2 | Title writes (DirectStorage, kernel, CPU by guard, remaps) over a texture the GPU writes | derived registry invalidations (`reach`) | GPU-written colour textures registered by their title memory; `gpu_ahead` from each list's declared writes; refill, keep (C8.7) or rule-32 conflict, as vkback `derived_reach` | **complete** (was: not registered, never told) | C8.7, one-write-path.md 4; vkback derived.rs | 92f9cc7 | 139 render lib tests; no device test drives `reach` |
+| M3 | CPU store / write into bytes of a GPU-written copy (SYNC) | `cpu_sync` (review.rs) | Page marks at first GPU write (pagesync); `sync_cpu_access`: copies over the pages through every view, kept open, those ahead written back, answered with the write-back's timeline value | **complete** (was: answered "nothing", no page marked; the bridge never gave the waiters xuma-render's timeline) | C8.8-C8.9; liveproto cpusync; vkback texback.rs | 420827c | build + lib tests; not run on GPU |
+| M4 | A placed view of another shape over a GPU-written texture | `placed_alias` `Over::Mismatch` | write-back after each submission that may write it (back.rs) | complete (unchanged) | render-review W1 | — | xr-writeback-probe |
+| M5 | A placed view of the same texels as a GPU-written texture | `placed_alias` `Over::Alias` | view of its image in the view's format | complete (unchanged) | vkback `alias_at` | — | alias.rs tests |
+| M6 | A placed view of the same texels as a copy of title memory (object texture, or another description) | `placed_alias` → `copy_over` | view of that image (one texture, one image) | **complete** (was: a second copy, filled and refilled) | C1 (one identity) | a7951b9 | `a_view_of_a_copys_texels_shows_its_image` |
+| M7 | A streamed texture gaining lower levels | `placed_view` (key with base level) | the image held from the lower level replaces the higher ones at once | **incomplete**: duplicates removed (a60d090); the new image is still filled whole. Native target: one image, levels bound as they stream (sparse residency) | held.rs, F1 | a60d090 | 139 lib tests |
+| M8 | GPU→GPU over the same bytes, other identity (texture over texture, `written_over`) | alias census | measured only (census, `over_at_position` through aliases) | **incomplete**: awaiting the census run on a7951b9 | C9.3 | 54b7b50 | `the_objects_over_a_range_are_found_through_every_view_of_its_pages` |
+| M9 | Title GPU stores into title memory through buffer views / by address over a copy | — | not reported (C8 known gap; needs the translator's writer sets, C9.5) | **missing** (translator domain) | C8 gaps, C9.5 | — | — |
+| M10 | Imported host memory bound into the sparse title window | umem `queue_bind` | as before | **violates** VUID-02731: the driver advertises host-allocation import for no sparse buffer (measured) | external buffer properties query, RX 7800 XT | startup fact logged (6d60969); lead's study b995dabe | — |
+| M11 | 16 GiB window buffers | umem `window` | as before | **violates** VUID-06409 (maxBufferSize 2 GiB) | vk-poc 2026-12-04, VVL | logged (6d60969); lead's study | — |
+| M12 | Budget: allocations at the card's limit (RT, textures) | `Gpu::buffer_within`, `Renderer::room` | within the limit or refused; room from retiring images, idle placed textures, unshown copies (made again when named) | **complete** for the interface; RT call sites: RT agent | C4, C11 L2 | 166bfd1 | lib tests; not run on GPU |
+| M13 | ResourceMinLODClamp | `view_key` | `VkImageViewMinLodCreateInfoEXT`, null view past the last level | **complete** (was ignored) | vkback slotwrite.rs | 91ead9e | `a_shader_views_min_lod_clamp_is_applied` |
+| M14 | Storage views of sRGB textures; stencil SRV formats | `view_key` | linear twin format; stencil aspect, green | **complete** | vkback uav.rs, viewdesc | 91ead9e | images tests |
+| M15 | Image end with inline descriptors still naming it | `Images::completed` | the slots made null leave the view cache | **complete** (was: stale_inline 28, a later lookup got a null slot) | xr76 | 91ead9e | `an_inline_view_whose_image_ended_is_made_again` |
+| M16 | Image and view lifetimes by timeline (C4) | images retire queue (TwoStep), arena, retire.rs | destroyed after the last submission that may read them and no descriptor shows them | complete (reviewed) | resource-lifetime.md | — | images, views tests |
+| M17 | Remaps under copies and GPU-written textures (C5) | derived `Cause::Mapping` | registered again, filled from the new pages, `gpu_ahead` and page marks dropped | complete | C5 | 92f9cc7, 420827c | derived tests |
+| M18 | CPU reads of title memory a GPU-written texture covers | the fault handler (xuma-gpu-vk watch/readguard.rs) | while a copy is ahead, every view of its pages has no CPU access (armed by the renderer at each GPU write, `back_read_guard` -> `umem::pagesync::read_guard`); the first read faults, `SYNC` "read" writes the copies back (by bytes), the block gets its protection back; a store or a writer of ours is synchronised and disarms | **complete** (was: missing; vkback wrote back four kinds from a table) | E2 (one identity, plain CPU reads after the fence); C3, C8.7 | this commit | readguard tests (armed/keep/opening/forget; a real read fault synchronised and run again; a store into an armed block) |
+| M19 | Block slack of image memory (2.3 GB in xr76) | images.rs `Blocks` | first fit in 256 MiB blocks | **incomplete**: waiting for the run's numbers | xr76 | — | — |
+
+## Counts
+
+complete 12 (M1-M6, M12-M17 less M7/M8), incomplete 3 (M7, M8, M19), missing 2 (M9, M18),
+violates 2 (M10, M11; under the lead's study).
+
+## Console evidence (2026-12-12, second session)
+
+The platform references, in our words. Raw notes (disassembly, decompiler output) stay outside
+the repository.
+
+### E1. Unordered views of a depth-stencil texture's planes (M1)
+
+* **API contract.** The console's format list has three formats past the PC's for 16-bit depth
+  with stencil: 118 is the depth-stencil format (16-bit unorm depth, 8-bit uint stencil), 119 reads
+  its depth plane as a 16-bit unorm red channel (the stencil bits typeless), 120 reads its stencil
+  plane as an 8-bit uint **green** channel (the depth bits typeless). The 2D unordered view
+  description carries a plane index besides the mip level, so a view names one plane of a
+  multi-plane resource.
+* **ISA.** A title compute program of the shader store (container hash
+  `19b17027...`) loads four descriptors from one table at 32-byte steps (offsets 0x00, 0x20, 0x40,
+  0x60): it reads the first with a full image load (the depth plane), the second with
+  `image_load ... dmask:0x2` (only the green channel: the stencil plane viewed as format 120), and
+  writes them, each replicated over four lanes, with two `image_store` to the third and fourth
+  descriptors at the same coordinates. A depth-stencil texture is written plane by plane through
+  two unordered views; no attachment write is involved. The data's format is not in the
+  instruction (the store always carries four lanes; the descriptor's format decides), so which
+  view is R16 and which R8 comes from the descriptors: the title's view records of runs xr77
+  (probe traces: `srv fmt 119 dim 4` and `srv fmt 120 dim 4` read by the lighting draws) and the
+  unordered views of formats 119/120 the twin path made (xr79: 315 twins).
+* **Consequence for us.** Vulkan has no storage view of a depth image; the colour twin per plane
+  (M1, `twin.rs`) is the derived resource this hardware difference needs, kept equal to the plane
+  at the title's barriers. The 32-byte descriptor step is also the one `stores.rs` walks (M9).
+
+### E2. A CPU store into memory a GPU target covers (C8.7, SYNC; M3, M18)
+
+* **Memory model.** The console's memory functions place pages by bandwidth class only (standard
+  or GPU-optimal); CPU and GPU access are page protections of a view (CPU read/write, graphics
+  read-only/read-write/no-access, coherent, uncached). One physical page can have a CPU view and
+  a GPU view at once. There is no copy and no runtime call between a CPU store and the bytes the
+  GPU reads: the title's CPU stores are plain stores into its views (title-1021: the pool
+  processor described in E3 maps the same pages into a CPU read-write view and into the GPU
+  range).
+* **Ordering.** The GPU's writes reach memory at the title's queue signals with their flush
+  flags (colour block data and metadata, depth block data and metadata, texture L2 write-back);
+  a CPU reader waits on the fence.
+* **Consequence for us.** The console has one copy of a byte; our GPU-written textures are a
+  second one (the Vulkan image). C8.7's "the image is the authority while it is ahead" and the
+  SYNC write-back before a CPU store reproduce the console's single identity: the store lands over
+  what the GPU wrote, as on the console. The rule exists because of our copy, not as a console
+  rule; M20 removes the copy where the pages are GPU-only (then no SYNC is owed), and M18's read
+  guards cover the CPU's reads of the shared ones.
+
+### E3. Transient targets over shared physical pages (M20, M8)
+
+* **Title, Ghidra (title-1021, read-only).** The title keeps one pool of 64 KiB physical pages,
+  allocated GPU-optimal. It maps them at once into (a) a read-write CPU view and (b) a GPU-mapped
+  pool range the queue reads its page indices from. Its render targets live in a reserved GPU
+  range whose CPU protection is none. A page-mapping processor takes runs of commands (six kinds:
+  map from the free list with or without a mapping record, unmap returning pages to the free
+  list, ...); the free list is a packed list of 21-bit pool indices. For each batch it updates the
+  CPU view with one scatter mapping, then hands the GPU-range changes to the queue's
+  **batched page-mapping copy** (destination GPU address; ranges of pool pages: incrementing,
+  constant, null, skip; flags, among them "no hazard").
+* **API contract.** That queue call is ordered on the queue like work: a mapping takes effect
+  between the work submitted before and after it. Nothing in it initialises the pages: a target
+  mapped over pages another target wrote shows those bytes. The API's rules for placed or aliased
+  render targets and depth apply: before its first use the title discards it (discard call, or
+  a barrier from the undefined layout with the discard flag), clears it or overwrites it whole.
+  xr79 counted 2,061 discards and no aliasing barrier.
+* **Consequence for M20.** The console's model of its transient targets *is* page-granular
+  binding of shared pool pages, ordered on the queue. The native form is the same: images bound
+  page by page (opaque sparse binds, aliased) onto the card pages of those pool pages, rebound in
+  queue order when the title's mapping batch changes them; no copy, no fill on a remap (the
+  content after a remap is what the title leaves undefined until its discard or clear). Caveat
+  for the shared interface (below): the pool's pages also have a CPU view, so they are not
+  "GPU-only" by their physical page, only by the targets' virtual range.
+
+## Shared interface: card pages of physical pages (M20 with the umem placement work)
+
+To b995dabe, through the integrator. Goal: one card page per physical page, whoever binds it;
+no duplicated VRAM; C1 (one identity), C2 (addressing), aliases and remaps without copies or
+indirections.
+
+1. **Who allocates.** umem owns card memory for title pages: `Memory::card_page(page) ->
+   CardPage { memory, offset }` keyed by the ledger's physical page (number + birth). For a page
+   umem places in VRAM (GPU-only title memory, b995dabe) it is that page's own backing, made when
+   the page is made. For a page that lives in imported host memory (CPU/GPU shared) and that a
+   GPU-written image needs on the card, umem makes a **derived card page** on the first request
+   and keeps it in the same table (one per physical page, whoever asks; a ledger-owned derived
+   resource). The renderer never allocates target memory itself any more.
+2. **How images bind.** The renderer resolves an image's title range to physical pages at its
+   position (`in_place_pages` / `backings_at_position`), takes a hold per page
+   (`card_hold(pages, holder) -> Vec<CardPage>`), and binds them with `bind_image_pages`
+   (opaque sparse, SPARSE_ALIASED), queued with the window binds so the ordering of binds and
+   submissions is umem's one order. Every image over the same physical page gets the same card
+   page: the console's aliasing, natively.
+3. **Remaps.** A remap is a ledger transition (C0/C5). umem's queue-ordered mapping (the title's
+   batched page-mapping copy) and the derived registry tell the renderer which of an image's
+   pages changed (`Cause::Mapping` with the pages); the renderer rebinds only those 64 KiB
+   ranges (`bind_image_pages` with image offsets), takes holds on the new pages and releases the
+   old. No new image, no copy, no fill (E3). Pages that became null are bound to nothing
+   (sparse residency of the console's null pages).
+4. **Content and coherence.** A card page that *is* the title page (VRAM placement): the image is
+   the title memory; nothing to write back; a title access of those bytes through another shape
+   (a placed view of another description, a buffer view) reads the driver's layout, so such an
+   access gets a derived conversion at its consumer (C9.2; M4's path reversed), never a write-back
+   into the same page. A derived card page (host-backed shared page): the image is ahead of the
+   host page while the GPU writes it (C8.7); SYNC write-backs (M3/item 5) and the read guards
+   (M18) keep the CPU view right.
+5. **Retirement.** Holds are released by timeline value (C4): a card page goes when its last
+   holder released it and the GPU passed the last submission that read it. A VRAM title page is
+   freed by umem only after the ledger's Freed transition reached every holder (the renderer
+   unbinds or rebinds first). A derived card page is freed when its last hold goes or its host
+   page leaves the ledger.
+6. **Budget.** Card pages are charged once, to the page (title account for VRAM title pages,
+   derived account for derived card pages); images over them charge nothing.
+
+## Hooks outside my files (listed in the commits)
+
+front.rs (`Catalog::twin`, one call per barrier arm), renderer.rs (Tables twins, room stats,
+`keep_room`, `copy_noted`, `forget_slots`), review.rs (`cpu_sync` answer, counters),
+entries.rs (null view), views.rs (`forget_slots`), placed.rs (`superseded_by_levels`,
+`placed_evict_idle`), vkback-bridge (cpusync timeline), render Cargo.toml (xuma-liveproto).
+
+## xr79 (census on a7951b9, loading screens only, 150 s): what holds the card
+
+| Class | Count | Bytes |
+|---|---|---|
+| shared texture copies (blocks) | 16,049 | 1.29 GB in 5 blocks |
+| own render targets | 433 | 2.61 GB |
+| own depth | 352 | 0.76 GB |
+| depth twins (with their buffers, before c796a25) | 315 | 0.66 GB |
+
+Census: GPU->GPU 59,655 overlaps, all partial, none of the same shape, through page aliases (raw
+addresses far apart); GPU->copy 64,884 (56,745 partial); no aliasing barrier, 2,061 discards;
+516 remaps under GPU-written textures. Almost all from one 3840x2160 target whose pages the
+title gives to its other transient targets through mappings.
+
+Consequences:
+* The streamed-levels duplicates are not what fills the card at loading (superseded 0, placed
+  1.29 GB in all). M7 keeps its design (one sparse resident image, levels bound and filled as they
+  become resident; umem level binds b646633) but comes after M20.
+* Twins: c796a25 drops their buffers (maintenance8), about half of the 0.66 GB.
+* **M20, next: card memory of GPU-written textures keyed by the title's physical pages.** On the
+  console the transient targets are the same memory. Natively: a GPU-written image is bound page
+  by page (opaque sparse binds, `Memory::bind_image_pages`) onto card pages keyed by the ledger's
+  physical identity of the title page each 64 KiB stands for (`Backing`), shared by every image
+  over the same pages; a remap rebinds the pages that changed (no new image), the old card pages
+  retire behind the readers (C4). Memory: the union of the targets' physical pages instead of
+  one allocation each (2.6 GB of own targets for a few hundred MB of distinct pages in xr79).
+  Open before it becomes the default: whether sparse-bound targets keep the driver's colour and
+  depth compression (to measure with a probe drawing into a sparse-bound and a plain target,
+  GPU time by timestamps).
+
+### Agreed split with the umem conformance work (b995dabe), 2026-12-12
+
+* One physical page, one card page: a title page umem backs with native VRAM is its own card
+  page; M20 binds images onto that `(memory, offset)` (`memory_of`, with the page's kind,
+  native or host import; `is_native_vram` as a shortcut).
+* "GPU-only" is a fact of the **physical page** (every view in the ledger), not of a virtual
+  range: E3's pool pages have a CPU read-write view besides the targets' GPU range.
+* One table of card pages standing for host pages: umem's (cardcopy generalised to
+  `card_page(physical page)`); the renderer holds and releases them by timeline value and never
+  allocates target memory itself; no card copy of a native VRAM page (guard at its call site).
+* A native page bound to an image holds the driver's layout: a title access through another
+  shape gets a derived conversion at its consumer, never a write-back into the same page.
+* Budget: native VRAM chunks in umem's VRAM kind; derived card pages in a `Card` account of
+  budget.rs, charged when umem makes them; images over them charge nothing; one heap.

@@ -21,9 +21,10 @@
 //!   structure answers for content the title replaced).
 //! * A build always makes a new structure: work already submitted keeps tracing the old one.
 //! * Compaction on the card: bottom levels report their compacted size (query); the title's
-//!   compacting copy gets a compacted structure, and a bottom level unchanged for a while is
-//!   compacted in place of itself. The postbuild answers stay the console's sizes, the ones the
-//!   title places its copies with.
+//!   compacting copy (the only copy mode the console's builder acts on) gets a compacted structure, and a bottom level unchanged for a while is
+//!   compacted in place of itself. Postbuild answers come from the built structure, as the
+//!   console's: the compacted and serialization sizes from size queries copied by the GPU into the
+//!   title's addresses right after the build, the current size the structure's own.
 //! * Memory: structures in chunks with free lists; chunks left empty are given back under VRAM
 //!   pressure.
 //! * Counted, never approximated: every refusal is in the report's IGNORED line; an instance
@@ -119,6 +120,23 @@ pub enum Geom {
     Instances { data: u64 },
 }
 
+/// What a Vulkan update repeats of its source build (`vkCmdBuildAccelerationStructuresKHR` with
+/// mode `UPDATE`): the flags, the geometry count, and per geometry its type, flags, primitive
+/// count, highest vertex, index and transform presence, box stride. Not the data addresses: an
+/// update reads new ones. (vkback `shape_of`; vk261: an update of another shape took the driver
+/// down at the submit.)
+pub fn shape(flags: vk::BuildAccelerationStructureFlagsKHR, geoms: &[Geom], counts: &[u32]) -> Vec<u64> {
+    let mut v = vec![u64::from(flags.as_raw()), geoms.len() as u64];
+    for (g, &n) in geoms.iter().zip(counts) {
+        match *g {
+            Geom::Triangles { flags, max_vertex, indices, transform, .. } => v.extend([1 | u64::from(flags) << 8 | u64::from(indices != 0) << 40 | u64::from(transform != 0) << 41, u64::from(max_vertex) | u64::from(n) << 32]),
+            Geom::Aabbs { flags, stride, .. } => v.extend([2 | u64::from(flags) << 8 | stride << 42, u64::from(n) << 32]),
+            Geom::Instances { .. } => v.extend([3, u64::from(n) << 32]),
+        }
+    }
+    v
+}
+
 impl Geom {
     fn vk(&self) -> vk::AccelerationStructureGeometryKHR<'static> {
         match *self {
@@ -158,6 +176,10 @@ pub struct AsBuild {
     pub counts: Vec<u32>,
     /// The compacted-size query slot it reports to.
     pub query: Option<u32>,
+    /// An update (refit) of this structure into `dst`; null: a build.
+    pub src: vk::AccelerationStructureKHR,
+    /// The serialization-size query slot it reports to (a postbuild answer of that kind).
+    pub serial: Option<u32>,
 }
 
 /// What recording an [`RtRecord`] needs (cloned to the workers once per round).
@@ -167,6 +189,8 @@ pub struct RtCtx {
     pub inputs: (vk::Pipeline, vk::PipelineLayout),
     pub table: vk::Buffer,
     pub queries: vk::QueryPool,
+    /// Serialization-size queries (postbuild answers of that kind).
+    pub serial_queries: vk::QueryPool,
 }
 
 /// What is recorded for one `HwRtBuild` or `HwRtCopy` call (or the front's own maintenance),
@@ -181,13 +205,39 @@ pub struct RtRecord {
     pub compactions: Vec<(vk::AccelerationStructureKHR, vk::AccelerationStructureKHR)>,
     /// Top-level table entries to write, in this order: (entry, host structure address).
     pub table: Vec<(u32, u64)>,
-    /// Postbuild answers: (title address, value).
+    /// Postbuild answers known when planned: (title address, value), written by the front in
+    /// list order.
     pub postbuild: Vec<(u64, u64)>,
+    /// Postbuild answers the GPU writes from a size query of the structure just built, right after
+    /// its build (the console writes them from the built structure too).
+    pub queried: Vec<Queried>,
+}
+
+/// A postbuild answer from a size query: the title address, the kind (compacted size, or
+/// serialization size), the query slot, and where the address is in a buffer once the front
+/// located it (`RtRecord::locate`).
+#[derive(Clone, Copy, Debug)]
+pub struct Queried {
+    pub address: u64,
+    pub serial: bool,
+    pub query: u32,
+    pub at: Option<(vk::Buffer, u64)>,
 }
 
 impl RtRecord {
     pub fn is_empty(&self) -> bool {
-        self.inputs.is_none() && self.builds.is_empty() && self.compactions.is_empty() && self.table.is_empty()
+        self.inputs.is_none() && self.builds.is_empty() && self.compactions.is_empty() && self.table.is_empty() && self.queried.is_empty()
+    }
+
+    /// The queried answers' title addresses located in buffers (`locate`: the front's catalog);
+    /// returns how many could not be (not written: counted by the caller).
+    pub fn locate(&mut self, locate: impl Fn(u64, u64) -> Option<(vk::Buffer, u64)>) -> u32 {
+        let mut missed = 0;
+        for q in &mut self.queried {
+            q.at = locate(q.address, 8);
+            missed += u32::from(q.at.is_none());
+        }
+        missed
     }
 }
 
@@ -204,8 +254,9 @@ struct Host {
     compact: bool,
     /// A top level's bitmap of the snapshot rows its instances named (host pointer, words).
     bits: Option<(*const u32, u32)>,
-    /// A compacted copy was made from it: never compacted again.
-    compacted_from: bool,
+    /// A bottom level built with `ALLOW_UPDATE`: its build's shape (`shape`), what a refit of it
+    /// must repeat.
+    updatable: Option<Vec<u64>>,
 }
 
 /// One chunk's free space: coalesced ranges indexed by offset and by size, best fit, O(log n)
@@ -324,15 +375,51 @@ impl FreeList {
 }
 
 /// Device memory for structures: chunks with first-fit free lists.
+/// What RT planning allocates with: the device, and the renderer's reclaimer (`Renderer::room`:
+/// makes `bytes` of a kind of memory room under the budget's limit; true when it is there).
+pub struct Space<'a> {
+    pub g: &'a Gpu,
+    pub room: &'a mut dyn FnMut(umem::Kind, u64) -> bool,
+}
+
+/// Where an RT allocation the round needs was placed (the budget contract).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Placed {
+    /// On the card, within its limit.
+    Card,
+    /// On the card, after the reclaimer made room.
+    CardReclaimed,
+    /// In the PC's memory: the card had no room and nothing to give back (slower to trace, never
+    /// wrong; the old renderer placed an RT heap block in the PC's heap the same way).
+    Pc,
+}
+
+/// The order of an RT allocation the round needs: the card within its limit; the card again after
+/// the reclaimer made room; the PC's memory; else refused (`None`: the build is refused, counted).
+/// Never past the card's limit.
+pub(crate) fn place_chunk<B>(mut card: impl FnMut() -> Option<B>, mut room: impl FnMut() -> bool, pc: impl FnOnce() -> Option<B>) -> Option<(B, Placed)> {
+    if let Some(b) = card() {
+        return Some((b, Placed::Card));
+    }
+    if room() && let Some(b) = card() {
+        return Some((b, Placed::CardReclaimed));
+    }
+    pc().map(|b| (b, Placed::Pc))
+}
+
 struct AsHeap {
     chunks: Vec<Option<(Buffer, FreeList)>>,
     chunk: u64,
     /// Frees refused by the free list (double frees): rule 32 in STRICT.
     bad_frees: u64,
+    /// Chunks placed in the PC's memory because the card had no room after the reclaimer, and
+    /// chunks the reclaimer made room for.
+    host_chunks: u64,
+    reclaimed_chunks: u64,
 }
 
 impl AsHeap {
-    fn alloc(&mut self, g: &Gpu, size: u64) -> Result<(usize, u64), String> {
+    fn alloc(&mut self, sp: &mut Space<'_>, size: u64) -> Result<(usize, u64), String> {
         let size = size.next_multiple_of(256);
         for (i, c) in self.chunks.iter_mut().enumerate() {
             let Some((_, free)) = c else { continue };
@@ -341,7 +428,25 @@ impl AsHeap {
             }
         }
         let n = size.max(self.chunk);
-        let b = g.buffer(umem::budget::Account::Other("xuma rt structures"), n, vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR, Place::Device)?;
+        let usage = vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR;
+        let acct = umem::budget::Account::RtStructure;
+        let why = std::cell::RefCell::new(String::new());
+        let g = sp.g;
+        let room = &mut *sp.room;
+        let (b, at) = place_chunk(
+            || g.buffer_within(acct, n, usage, Place::Device).map_err(|e| *why.borrow_mut() = e).ok().flatten(),
+            || room(umem::Kind::Vram, n),
+            || g.buffer_within(acct, n, usage, Place::Host).map_err(|e| why.borrow_mut().push_str(&format!("; in the PC's memory: {e}"))).ok().flatten(),
+        )
+        .ok_or_else(|| {
+            let w = why.borrow().clone();
+            if w.is_empty() { format!("{n} B: no room on the card after the reclaimer, none in the PC's memory") } else { w }
+        })?;
+        match at {
+            Placed::Pc => self.host_chunks += 1,
+            Placed::CardReclaimed => self.reclaimed_chunks += 1,
+            Placed::Card => {}
+        }
         let mut free = FreeList::new(b.size);
         let at = free.alloc(size).expect("a fresh chunk holds its first structure");
         let i = match self.chunks.iter().position(Option::is_none) {
@@ -397,7 +502,14 @@ pub struct RtStats {
     pub tlas: u64,
     pub copies: u64,
     pub updates_built_whole: u64,
+    /// Updates refitted from their source (`PERFORM_UPDATE` of an updatable bottom level of the
+    /// same shape).
+    pub refits: u64,
+    /// Of those, in place (the update's destination is its source, named by nothing else).
+    pub refits_in_place: u64,
     pub postbuild: u64,
+    /// Postbuild answers of a kind the console does not write for builds at run time.
+    pub postbuild_unknown: u64,
     pub structures: u64,
     pub destroyed: u64,
     pub forgotten: u64,
@@ -407,8 +519,6 @@ pub struct RtStats {
     pub compactions_deferred: u64,
     pub compactions_own: u64,
     pub compacted_saved: u64,
-    pub compactions_repeated: u64,
-    pub compactions_repeated_made: u64,
     /// Content changes at structures' addresses (kept: see `Rt::invalidated`).
     pub dest_writes: u64,
     pub compactions_bad_size: u64,
@@ -418,11 +528,17 @@ pub struct RtStats {
     /// modes, geometries the console builder does not take, top levels past the table.
     pub builds_failed: u64,
     pub copies_refused: u64,
+    /// Copies in a mode other than compaction: the console's builder does nothing for them.
+    pub copies_other_mode: u64,
     pub geometries_refused: u64,
     pub table_full: u64,
     /// The title's own inputs out of range, as `rt_inputs.comp` counts them.
     pub inputs_altered: [u64; 4],
     pub instances_unresolved: u64,
+    /// Structure chunks placed in the PC's memory (no room on the card after the reclaimer: the
+    /// compensating last step, never the normal path), and chunks the reclaimer made room for.
+    pub host_chunks: u64,
+    pub reclaimed_chunks: u64,
 }
 
 /// The hardware-RT manager (front thread only).
@@ -436,7 +552,9 @@ pub struct Rt {
     scratch_align: u64,
     pub book: Book,
     hosts: HashMap<Sid, Host>,
-    snapshot_buffers: HashMap<u32, (Buffer, u32)>,
+    /// The bottom levels' table written for this round: (snapshot, round, device address, rows).
+    /// A lease of the upload ring, like the jobs it is read with.
+    table_lease: Option<(u32, u64, u64, u32)>,
     /// The top-level table (set 0 binding 7) and the empty top level at entry 0.
     pub table_buffer: Buffer,
     /// The keys' area of the heap's tables buffer (`TLAS_KEYS`), 8 bytes an entry.
@@ -446,6 +564,10 @@ pub struct Rt {
     pub pending_table: Vec<(u32, u64)>,
     queries: vk::QueryPool,
     free_queries: Vec<u32>,
+    /// Serialization-size query slots, and those in use with the submission that writes them.
+    serial_queries: vk::QueryPool,
+    free_serial: Vec<u32>,
+    serial_pending: Vec<(u64, u32)>,
     /// Bottom levels to compact in place of themselves at the next maintenance.
     due: Vec<Sid>,
     /// Derived registrations of console structures: id to console address, and back.
@@ -468,21 +590,39 @@ pub struct Rt {
 // SAFETY: Vulkan handles and mapped buffers used by the front's thread.
 unsafe impl Send for Rt {}
 
-/// `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_TYPE` answers: the console's sizes,
-/// the ones the title places its copies with (our registrations cover the same bytes).
-fn answers(b: &Build, out: &mut Vec<(u64, u64)>) {
+/// `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_TYPE` answers of a built structure
+/// (the console writes them from the built structure: one GPU program for the compacted and the
+/// current size, another for the serialization; stream-rt.md E10). `size`: our structure's size;
+/// `compact`: its compacted-size query (a compactable bottom level); `serial`: a serialization
+/// query slot if one is asked; `pointers`: a top level's instances (bottom levels it points at).
+fn answers(b: &Build, size: u64, compact: Option<u32>, mut serial: impl FnMut() -> Option<u32>, pointers: u64, rec: &mut RtRecord) -> (u64, Option<u32>) {
+    let (mut unknown, mut slot) = (0, None);
     for &(address, kind) in &b.postbuild {
         match kind {
-            // Compacted and current size.
-            0 | 3 => out.push((address, b.told)),
-            // Serialization: size and bottom-level pointers.
+            // Compacted size: the query of the build; a structure built without compaction (an
+            // updatable bottom level, a top level) compacts to its own size.
+            0 => match compact {
+                Some(query) => rec.queried.push(Queried { address, serial: false, query, at: None }),
+                None => rec.postbuild.push((address, size)),
+            },
+            // Current size.
+            3 => rec.postbuild.push((address, size)),
+            // Serialization: its size (a query of the built structure) and the bottom-level pointers.
             2 => {
-                out.push((address, b.told));
-                out.push((address + 8, 0));
+                match slot.or_else(&mut serial) {
+                    Some(query) => {
+                        slot = Some(query);
+                        rec.queried.push(Queried { address, serial: true, query, at: None });
+                    }
+                    None => unknown += 1,
+                }
+                rec.postbuild.push((address + 8, pointers));
             }
-            _ => {}
+            // Tools' and the offline statistics (refused by the console for builds at run time).
+            _ => unknown += 1,
         }
     }
+    (unknown, slot)
 }
 
 /// Planning state of one call: the jobs and the record.
@@ -503,7 +643,7 @@ impl Rt {
         unsafe { g.instance.get_physical_device_properties2(g.pdev, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut props)) };
         let e = |x: vk::Result| format!("rt: {x}");
         // SAFETY: object creation on a live device.
-        let (inputs_layout, inputs_pipeline, queries) = unsafe {
+        let (inputs_layout, inputs_pipeline, queries, serial_queries) = unsafe {
             let range = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 28 }];
             let layout = g.dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&range), None).map_err(e)?;
             let code: Vec<u32> = RT_INPUTS_SPV.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
@@ -513,11 +653,12 @@ impl Rt {
             g.dev.destroy_shader_module(module, None);
             let pipe = r.map_err(|(_, x)| e(x))?[0];
             let qp = g.dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR).query_count(QUERIES), None).map_err(e)?;
-            (layout, pipe, qp)
+            let sq = g.dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR).query_count(QUERIES), None).map_err(e)?;
+            (layout, pipe, qp, sq)
         };
         let entries = vkshader::emit::TLAS_TABLE_ENTRIES as usize;
-        let table_buffer = g.buffer(umem::budget::Account::Other("xuma rt top levels"), entries as u64 * 8, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST, Place::Upload)?;
-        let counters = g.buffer(umem::budget::Account::Other("xuma rt counters"), 128, vk::BufferUsageFlags::STORAGE_BUFFER, Place::Upload)?;
+        let table_buffer = g.buffer(umem::budget::Account::RtScratch, entries as u64 * 8, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST, Place::Upload)?;
+        let counters = g.buffer(umem::budget::Account::RtScratch, 128, vk::BufferUsageFlags::STORAGE_BUFFER, Place::Upload)?;
         let keys_end = u64::from(vkshader::emit::TLAS_KEYS) + entries as u64 * 8;
         if keys_end > heap.tables.size {
             return Err(format!("the tables buffer ({} B) has no room for the top-level keys (to {keys_end})", heap.tables.size));
@@ -533,19 +674,22 @@ impl Rt {
             accel,
             inputs_pipeline,
             inputs_layout,
-            heap: AsHeap { chunks: Vec::new(), chunk: 64 << 20, bad_frees: 0 },
+            heap: AsHeap { chunks: Vec::new(), chunk: 64 << 20, bad_frees: 0, host_chunks: 0, reclaimed_chunks: 0 },
             ring: Ring::new("xuma rt inputs", usage, vk::BufferUsageFlags2KHR::empty(), Place::Device, 32 << 20),
             upload: Ring::new("xuma rt jobs", usage, vk::BufferUsageFlags2KHR::empty(), Place::Upload, 4 << 20),
             scratch_align: u64::from(props.min_acceleration_structure_scratch_offset_alignment).max(256),
             book: Book::new(entries),
             hosts: HashMap::new(),
-            snapshot_buffers: HashMap::new(),
+            table_lease: None,
             table_buffer,
             keys,
             empty: None,
             pending_table: Vec::new(),
             queries,
             free_queries: (0..QUERIES).rev().collect(),
+            serial_queries,
+            free_serial: (0..QUERIES).rev().collect(),
+            serial_pending: Vec::new(),
             due: Vec::new(),
             derived: HashMap::new(),
             derived_of: HashMap::new(),
@@ -562,7 +706,7 @@ impl Rt {
     }
 
     pub fn ctx(&self) -> RtCtx {
-        RtCtx { accel: self.accel.clone(), inputs: (self.inputs_pipeline, self.inputs_layout), table: self.table_buffer.buf, queries: self.queries }
+        RtCtx { accel: self.accel.clone(), inputs: (self.inputs_pipeline, self.inputs_layout), table: self.table_buffer.buf, queries: self.queries, serial_queries: self.serial_queries }
     }
 
     /// The Execute's timeline value and the GPU's progress: what completed is collected first,
@@ -581,8 +725,8 @@ impl Rt {
     }
 
     /// Storage and a Vulkan structure of `size` bytes.
-    fn make(&mut self, g: &Gpu, size: u64, top: bool) -> Result<(vk::AccelerationStructureKHR, u64, (usize, u64, u64)), String> {
-        let (chunk, at) = self.heap.alloc(g, size)?;
+    fn make(&mut self, sp: &mut Space<'_>, size: u64, top: bool) -> Result<(vk::AccelerationStructureKHR, u64, (usize, u64, u64)), String> {
+        let (chunk, at) = self.heap.alloc(sp, size)?;
         let ci = vk::AccelerationStructureCreateInfoKHR::default()
             .buffer(self.heap.buffer(chunk))
             .offset(at)
@@ -602,10 +746,10 @@ impl Rt {
     }
 
     /// A host structure of `size` bytes in the books (named by nobody, not recorded yet).
-    fn create(&mut self, g: &Gpu, size: u64, top: bool, compact: bool) -> Result<Sid, String> {
-        let (accel, addr, storage) = self.make(g, size, top)?;
+    fn create(&mut self, sp: &mut Space<'_>, size: u64, top: bool, compact: bool) -> Result<Sid, String> {
+        let (accel, addr, storage) = self.make(sp, size, top)?;
         let s = self.book.create(top, self.value);
-        self.hosts.insert(s, Host { accel, addr, storage, query: None, compacted: None, round: self.round, compact, bits: None, compacted_from: false });
+        self.hosts.insert(s, Host { accel, addr, storage, query: None, compacted: None, round: self.round, compact, bits: None, updatable: None });
         self.stats.structures += 1;
         Ok(s)
     }
@@ -632,37 +776,43 @@ impl Rt {
     }
 
     fn sizes(&self, geoms: &[Geom], counts: &[u32], top: bool, flags: vk::BuildAccelerationStructureFlagsKHR) -> (u64, u64) {
+        let (size, build, _) = self.sizes3(geoms, counts, top, flags);
+        (size, build)
+    }
+
+    /// Structure size, build scratch and update scratch.
+    fn sizes3(&self, geoms: &[Geom], counts: &[u32], top: bool, flags: vk::BuildAccelerationStructureFlagsKHR) -> (u64, u64, u64) {
         let vg: Vec<vk::AccelerationStructureGeometryKHR<'_>> = geoms.iter().map(Geom::vk).collect();
         let ty = if top { vk::AccelerationStructureTypeKHR::TOP_LEVEL } else { vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL };
         let info = vk::AccelerationStructureBuildGeometryInfoKHR::default().ty(ty).flags(flags).mode(vk::BuildAccelerationStructureModeKHR::BUILD).geometries(&vg);
         let mut s = vk::AccelerationStructureBuildSizesInfoKHR::default();
         // SAFETY: a query; the geometry descriptions live across the call.
         unsafe { self.accel.get_acceleration_structure_build_sizes(vk::AccelerationStructureBuildTypeKHR::DEVICE, &info, counts, &mut s) };
-        (s.acceleration_structure_size, s.build_scratch_size)
+        (s.acceleration_structure_size, s.build_scratch_size, s.update_scratch_size)
     }
 
-    fn lease(&mut self, g: &Gpu, bytes: u64, align: u64) -> Result<u64, String> {
-        let (i, o) = self.ring.alloc(g, bytes.max(16), align, u32::MAX, self.value, self.done)?;
+    fn lease(&mut self, sp: &mut Space<'_>, bytes: u64, align: u64) -> Result<u64, String> {
+        let (i, o) = self.ring.alloc_within(sp, bytes.max(16), align, u32::MAX, self.value, self.done)?;
         Ok(self.ring.buffer(i).addr + o)
     }
 
-    fn scratch(&mut self, g: &Gpu, bytes: u64) -> Result<u64, String> {
-        Ok(self.lease(g, bytes + self.scratch_align, self.scratch_align)?.next_multiple_of(self.scratch_align))
+    fn scratch(&mut self, sp: &mut Space<'_>, bytes: u64) -> Result<u64, String> {
+        Ok(self.lease(sp, bytes + self.scratch_align, self.scratch_align)?.next_multiple_of(self.scratch_align))
     }
 
     /// The record that makes the empty top level (entry 0: every lookup that finds nothing
     /// misses), once, for the first Execute's setup, before any list.
-    pub fn start(&mut self, g: &Gpu) -> Option<Result<RtRecord, String>> {
+    pub fn start(&mut self, sp: &mut Space<'_>) -> Option<Result<RtRecord, String>> {
         if self.empty.is_some() {
             return None;
         }
-        let make = |rt: &mut Rt| -> Result<RtRecord, String> {
+        let mut make = |rt: &mut Rt| -> Result<RtRecord, String> {
             let geom = Geom::Instances { data: 0 };
             let (size, scratch) = rt.sizes(&[geom], &[0], true, vk::BuildAccelerationStructureFlagsKHR::empty());
-            let (accel, addr, _) = rt.make(g, size, true)?;
-            let s = rt.scratch(g, scratch)?;
+            let (accel, addr, _) = rt.make(sp, size, true)?;
+            let s = rt.scratch(sp, scratch)?;
             rt.empty = Some((accel, addr));
-            Ok(RtRecord { builds: vec![AsBuild { top: true, flags: vk::BuildAccelerationStructureFlagsKHR::empty(), dst: accel, scratch: s, geoms: vec![geom], counts: vec![0], query: None }], table: vec![(0, addr)], ..Default::default() })
+            Ok(RtRecord { builds: vec![AsBuild { top: true, flags: vk::BuildAccelerationStructureFlagsKHR::empty(), dst: accel, scratch: s, geoms: vec![geom], counts: vec![0], query: None, src: vk::AccelerationStructureKHR::null(), serial: None }], table: vec![(0, addr)], ..Default::default() })
         };
         Some(make(self))
     }
@@ -761,16 +911,12 @@ impl Rt {
     /// levels before them). The call's inputs table is reserved first for every build it may
     /// need; each build is then prepared whole and only then named and published; one that
     /// cannot be made is taken out and its address names nothing.
-    pub fn plan_build(&mut self, g: &Gpu, builds: &[Build], bias: u64, position: u64, sent: u64) -> RtRecord {
+    pub fn plan_build(&mut self, sp: &mut Space<'_>, builds: &[Build], bias: u64, position: u64, sent: u64) -> RtRecord {
         let mut call = Call { jobs: Vec::new(), rec: RtRecord::default() };
-        for b in builds {
-            answers(b, &mut call.rec.postbuild);
-        }
-        self.stats.postbuild += call.rec.postbuild.len() as u64;
         // At most three jobs a geometry and one a top level.
         let bound: u64 = builds.iter().map(|b| if b.kind == 0 { 1 } else { 3 * b.geometries.len() as u64 }).sum();
         let jobs_at = if bound > 0 {
-            match self.upload.alloc(g, bound * 64, 64, u32::MAX, self.value, self.done) {
+            match self.upload.alloc_within(sp, bound * 64, 64, u32::MAX, self.value, self.done) {
                 Ok((i, o)) => Some((i, o)),
                 Err(e) => {
                     // Nothing prepared, nothing named: every build of the call refused, their
@@ -789,9 +935,25 @@ impl Rt {
         let (bottoms, tops): (Vec<&Build>, Vec<&Build>) = builds.iter().partition(|b| b.kind != 0);
         for b in bottoms.into_iter().chain(tops) {
             let (jobs_before, builds_before) = (call.jobs.len(), call.rec.builds.len());
-            let staged = if b.kind == 0 { self.stage_top(g, b, bias, &mut call) } else { self.stage_bottom(g, b, bias, &mut call) };
+            let staged = if b.kind == 0 { self.stage_top(sp, b, bias, &mut call) } else { self.stage_bottom(sp, b, bias, &mut call) };
             match staged {
                 Ok(s) => {
+                    // Its postbuild answers, from the structure just prepared.
+                    if !b.postbuild.is_empty() {
+                        let h = &self.hosts[&s];
+                        let (size, compact) = (h.storage.2, h.query);
+                        let pointers = if b.kind == 0 && b.instances != 0 { u64::from(b.num_descs) } else { 0 };
+                        let free = &mut self.free_serial;
+                        let (unknown, slot) = answers(b, size, compact, || free.pop(), pointers, &mut call.rec);
+                        if let Some(q) = slot {
+                            if let Some(last) = call.rec.builds.last_mut() {
+                                last.serial = Some(q);
+                            }
+                            self.serial_pending.push((self.value, q));
+                        }
+                        self.stats.postbuild += b.postbuild.len() as u64;
+                        self.stats.postbuild_unknown += unknown;
+                    }
                     if self.built_at.len() < 1 << 20 {
                         self.built_at.insert(b.dest);
                     }
@@ -799,6 +961,12 @@ impl Rt {
                     self.register(b.dest, position);
                 }
                 Err((s, e)) => {
+                    // A refused build answers the size the title was told (counted refused).
+                    for &(address, kind) in &b.postbuild {
+                        if kind != 2 {
+                            call.rec.postbuild.push((address, b.told));
+                        }
+                    }
                     call.jobs.truncate(jobs_before);
                     call.rec.builds.truncate(builds_before);
                     if let Some(s) = s {
@@ -837,17 +1005,17 @@ impl Rt {
     }
 
     /// Prepares a bottom level: its inputs' jobs, its structure, scratch and size query.
-    fn stage_bottom(&mut self, g: &Gpu, b: &Build, bias: u64, call: &mut Call) -> Result<Sid, (Option<Sid>, String)> {
+    fn stage_bottom(&mut self, sp: &mut Space<'_>, b: &Build, bias: u64, call: &mut Call) -> Result<Sid, (Option<Sid>, String)> {
         let aabbs = b.geometries.iter().any(|x| x.kind == 1);
         let mut geoms = Vec::with_capacity(b.geometries.len());
         let mut counts = Vec::with_capacity(b.geometries.len());
-        let dummy = self.lease(g, 64, 16).map_err(|e| (None, e))?;
+        let dummy = self.lease(sp, 64, 16).map_err(|e| (None, e))?;
         // A geometry that cannot be given keeps its place empty: GeometryIndex stays the title's.
         let empty = |aabbs: bool| if aabbs { Geom::Aabbs { flags: 0, data: dummy, stride: 24 } } else { Geom::Triangles { flags: 0, vertices: dummy, max_vertex: 0, indices: 0, transform: 0 } };
         for x in &b.geometries {
             let flags = x.flags & 3;
             match (x.kind, aabbs) {
-                (0, false) => match self.triangles(g, x, flags, bias, &mut call.jobs).map_err(|e| (None, e))? {
+                (0, false) => match self.triangles(sp, x, flags, bias, &mut call.jobs).map_err(|e| (None, e))? {
                     Some((geom, tris)) => {
                         geoms.push(geom);
                         counts.push(tris);
@@ -869,7 +1037,7 @@ impl Rt {
                         // Copied out of title memory by the inputs pass: the build reads only
                         // our memory (a count or stride past the title's range reads zeros there,
                         // not an unbound page).
-                        let data = self.lease(g, n * 24, 16).map_err(|e| (None, e))?;
+                        let data = self.lease(sp, n * 24, 16).map_err(|e| (None, e))?;
                         call.jobs.push(Job { src: start + bias, dst: data, count: n as u32, limit: stride as u32, mode: mode::AABBS, ..Default::default() });
                         geoms.push(Geom::Aabbs { flags, data, stride: 24 });
                         counts.push(n as u32);
@@ -884,27 +1052,67 @@ impl Rt {
                 }
             }
         }
-        // Position fetch reads the hit triangle's vertices from the structure; every bottom level
-        // may be compacted (the title's copy, or ours once it stays unchanged). An update is built
-        // whole (correct; a refit is a later optimisation).
-        let flags = (vk::BuildAccelerationStructureFlagsKHR::from_raw(b.flags & 0x1F) | vk::BuildAccelerationStructureFlagsKHR::ALLOW_DATA_ACCESS | vk::BuildAccelerationStructureFlagsKHR::ALLOW_COMPACTION) & !vk::BuildAccelerationStructureFlagsKHR::ALLOW_UPDATE;
-        if b.flags & 0x20 != 0 {
-            self.stats.updates_built_whole += 1;
+        // Position fetch reads the hit triangle's vertices from the structure. A bottom level the
+        // title builds updatable keeps `ALLOW_UPDATE` (its updates refit it); any other may be
+        // compacted (the title's copy, or ours once it stays unchanged), as the old renderer did.
+        type F = vk::BuildAccelerationStructureFlagsKHR;
+        let mut flags = F::from_raw(b.flags & 0x1F) | F::ALLOW_DATA_ACCESS;
+        let updatable = flags.contains(F::ALLOW_UPDATE);
+        if !updatable {
+            flags |= F::ALLOW_COMPACTION;
         }
-        let (size, scratch) = self.sizes(&geoms, &counts, false, flags);
-        let s = self.create(g, size, false, false).map_err(|e| (None, e))?;
-        let sc = self.scratch(g, scratch).map_err(|e| (Some(s), e))?;
-        let query = self.free_queries.pop();
+        let want = shape(flags, &geoms, &counts);
+        // `PERFORM_UPDATE`: a refit of the source's structure when it was built updatable with the
+        // same shape in an earlier submission (the update reads it); else built whole. Into a new
+        // structure: work already submitted keeps tracing the source, which lives until this one.
+        let src = if b.is_update() {
+            let from = self.book.named(b.source).filter(|&x| self.book.is_live(x) && !self.book.slot(x).top && self.book.slot(x).built < self.value && self.hosts.get(&x).is_some_and(|h| h.updatable.as_ref() == Some(&want)));
+            if from.is_none() {
+                self.stats.updates_built_whole += 1;
+            }
+            from
+        } else {
+            None
+        };
+        let (size, build_scratch, update_scratch) = self.sizes3(&geoms, &counts, false, flags);
+        // In place, as the console updates: the title's update into its own source, which no other
+        // address names (a clone shares the structure and keeps its content: a snapshot). Work
+        // submitted before traces the old content first (one queue, the build's barrier); top
+        // levels keep naming the same structure (the title builds them again after an update).
+        // No structure made, no memory doubled, the books' version unchanged (no new instance
+        // table).
+        if let Some(x) = src.filter(|&x| b.source == b.dest && self.book.named(b.dest) == Some(x) && self.book.slot(x).names == 1) {
+            let sc = self.scratch(sp, update_scratch).map_err(|e| (None, e))?;
+            self.book.rebuilt(x, self.value);
+            self.stats.refits += 1;
+            self.stats.refits_in_place += 1;
+            self.stats.blas += 1;
+            let accel = self.hosts[&x].accel;
+            call.rec.builds.push(AsBuild { top: false, flags, dst: accel, scratch: sc, geoms, counts, query: None, src: accel, serial: None });
+            return Ok(x);
+        }
+        let s = self.create(sp, size, false, false).map_err(|e| (None, e))?;
+        let sc = self.scratch(sp, if src.is_some() { update_scratch } else { build_scratch }).map_err(|e| (Some(s), e))?;
+        let query = if flags.contains(F::ALLOW_COMPACTION) { self.free_queries.pop() } else { None };
+        let src_accel = match src {
+            Some(x) => {
+                self.book.used(x, self.value);
+                self.stats.refits += 1;
+                self.hosts[&x].accel
+            }
+            None => vk::AccelerationStructureKHR::null(),
+        };
         let h = self.hosts.get_mut(&s).unwrap();
         h.query = query;
-        call.rec.builds.push(AsBuild { top: false, flags, dst: h.accel, scratch: sc, geoms, counts, query });
+        h.updatable = updatable.then_some(want);
+        call.rec.builds.push(AsBuild { top: false, flags, dst: h.accel, scratch: sc, geoms, counts, query, src: src_accel, serial: None });
         self.stats.blas += 1;
         Ok(s)
     }
 
     /// A triangle geometry's inputs: the jobs that make them and the geometry, or `None` for an
     /// empty one (counted when the title gave a format the console builder does not take).
-    fn triangles(&mut self, g: &Gpu, x: &Geometry, flags: u32, bias: u64, jobs: &mut Vec<Job>) -> Result<Option<(Geom, u32)>, String> {
+    fn triangles(&mut self, sp: &mut Space<'_>, x: &Geometry, flags: u32, bias: u64, jobs: &mut Vec<Job>) -> Result<Option<(Geom, u32)>, String> {
         let (vcount, icount) = (x.vertex_count(), x.index_count());
         let tris = if icount > 0 { icount / 3 } else { vcount / 3 };
         let vfmt = x.vertex_format();
@@ -928,7 +1136,7 @@ impl Rt {
             return Ok(None);
         }
         let stride = (x.vertex_stride() & 0x7FFF) as u32;
-        let vb = self.lease(g, u64::from(vcount) * 12, 16)?;
+        let vb = self.lease(sp, u64::from(vcount) * 12, 16)?;
         jobs.push(if kind == u32::MAX {
             Job { src: x.vertex_buffer() + bias, dst: vb, count: vcount, limit: stride.max(8), mode: mode::QUANT24, ..Default::default() }
         } else {
@@ -936,13 +1144,13 @@ impl Rt {
         });
         let mut indices = 0;
         if let Some(m) = imode {
-            let ib = self.lease(g, u64::from(tris) * 12, 16)?;
+            let ib = self.lease(sp, u64::from(tris) * 12, 16)?;
             jobs.push(Job { src: x.index_buffer() + bias, dst: ib, count: tris, limit: vcount, mode: m, ..Default::default() });
             indices = ib;
         }
         let mut transform = 0;
         if x.transform() != 0 {
-            let t = self.lease(g, 48, 16)?;
+            let t = self.lease(sp, 48, 16)?;
             jobs.push(Job { src: x.transform() + bias, dst: t, count: 12, mode: mode::TRANSFORM, ..Default::default() });
             transform = t;
         }
@@ -951,12 +1159,12 @@ impl Rt {
 
     /// Prepares a top level: the bottom levels' table it resolves against, its instances' job
     /// (with the bitmap of rows named), its structure and scratch.
-    fn stage_top(&mut self, g: &Gpu, b: &Build, bias: u64, call: &mut Call) -> Result<Sid, (Option<Sid>, String)> {
+    fn stage_top(&mut self, sp: &mut Space<'_>, b: &Build, bias: u64, call: &mut Call) -> Result<Sid, (Option<Sid>, String)> {
         let n = if b.instances == 0 { 0 } else { b.num_descs };
-        let (k, table, entries) = self.snapshot(g).map_err(|e| (None, e))?;
-        let out = self.lease(g, u64::from(n.max(1)) * 64, 16).map_err(|e| (None, e))?;
+        let (k, table, entries) = self.snapshot(sp).map_err(|e| (None, e))?;
+        let out = self.lease(sp, u64::from(n.max(1)) * 64, 16).map_err(|e| (None, e))?;
         let words = entries.div_ceil(32).max(1);
-        let (bi, bo) = self.upload.alloc(g, u64::from(words) * 4, 16, u32::MAX, self.value, self.done).map_err(|e| (None, e))?;
+        let (bi, bo) = self.upload.alloc_within(sp, u64::from(words) * 4, 16, u32::MAX, self.value, self.done).map_err(|e| (None, e))?;
         let bits = self.upload.buffer(bi);
         // SAFETY: a mapped chunk no running work reads.
         unsafe { std::ptr::write_bytes(bits.ptr.add(bo as usize), 0, words as usize * 4) };
@@ -967,66 +1175,85 @@ impl Rt {
         }
         let geoms = vec![Geom::Instances { data: out }];
         let (size, scratch) = self.sizes(&geoms, &[n], true, flags);
-        let s = self.create(g, size, true, false).map_err(|e| (None, e))?;
-        let sc = self.scratch(g, scratch).map_err(|e| (Some(s), e))?;
+        let s = self.create(sp, size, true, false).map_err(|e| (None, e))?;
+        let sc = self.scratch(sp, scratch).map_err(|e| (Some(s), e))?;
         if n > 0 {
             call.jobs.push(Job { src: b.instances + bias, dst: out, aux: table, count: n, limit: entries, mode: mode::INSTANCES, bits: bits_addr, ..Default::default() });
         }
         self.book.built_from(s, k);
         let h = self.hosts.get_mut(&s).unwrap();
         h.bits = Some((bits_ptr, words));
-        call.rec.builds.push(AsBuild { top: true, flags, dst: h.accel, scratch: sc, geoms, counts: vec![n], query: None });
+        call.rec.builds.push(AsBuild { top: true, flags, dst: h.accel, scratch: sc, geoms, counts: vec![n], query: None, src: vk::AccelerationStructureKHR::null(), serial: None });
         self.stats.tlas += 1;
         Ok(s)
     }
 
-    /// The bottom levels' table now: the books' snapshot and its buffer (made when it changed).
-    fn snapshot(&mut self, g: &Gpu) -> Result<(u32, u64, u32), String> {
+    /// The bottom levels' table now: the books' snapshot, written once a round into a lease of
+    /// the upload ring (read by this round's instance jobs only; the books keep the rows). It was
+    /// a buffer of its own per snapshot, a device allocation at each change of the books (609 in
+    /// xr76), and the first allocation to fail with the card full: 188 builds refused there, and
+    /// the instances that named their addresses unresolved.
+    fn snapshot(&mut self, sp: &mut Space<'_>) -> Result<(u32, u64, u32), String> {
         let ids: HashMap<u64, umem::derived::DerivedId> = self.derived_of.iter().map(|(&d, &id)| (d, id)).collect();
         let (k, fresh) = self.book.snapshot(self.value, |a, _| {
             let Some(&id) = ids.get(&a) else { return vec![] };
             umem::derived::other_addresses_at_position(&[id]).into_iter().flat_map(|(_, v)| v).collect()
         });
-        // Not fresh but without a buffer: its making failed before (memory), so make it now.
-        if let (false, Some((b, n))) = (fresh, self.snapshot_buffers.get(&k)) {
-            return Ok((k, b.addr, *n));
+        if fresh {
+            self.stats.tables += 1;
         }
-        let rows: Vec<(u64, u64)> = self.book.snapshot_rows(k).iter().map(|&(a, s)| (a, self.hosts[&s].addr)).collect();
-        let b = g.buffer(umem::budget::Account::Other("xuma rt bottom table"), (rows.len() as u64 * 16).max(16), vk::BufferUsageFlags::STORAGE_BUFFER, Place::Upload)?;
-        for (i, (a, h)) in rows.iter().enumerate() {
+        if let Some((_, _, addr, n)) = self.table_lease.filter(|&(lk, round, ..)| lk == k && round == self.round) {
+            return Ok((k, addr, n));
+        }
+        let rows = self.book.snapshot_rows(k);
+        let (i, o) = self.upload.alloc_within(sp, (rows.len() as u64 * 16).max(16), 16, u32::MAX, self.value, self.done)?;
+        let b = self.upload.buffer(i);
+        for (r, &(a, s)) in rows.iter().enumerate() {
             let mut row = [0u8; 16];
             row[..8].copy_from_slice(&a.to_le_bytes());
-            row[8..].copy_from_slice(&h.to_le_bytes());
-            // SAFETY: a fresh mapped buffer, 16 bytes a row inside it.
-            unsafe { b.write(i as u64 * 16, &row) };
+            row[8..].copy_from_slice(&self.hosts[&s].addr.to_le_bytes());
+            // SAFETY: the lease just taken, 16 bytes a row inside it; no running work reads it.
+            unsafe { b.write(o + r as u64 * 16, &row) };
         }
-        let (addr, n) = (b.addr, rows.len() as u32);
-        self.snapshot_buffers.insert(k, (b, n));
-        self.stats.tables += 1;
+        let (addr, n) = (b.addr + o, rows.len() as u32);
+        self.table_lease = Some((k, self.round, addr, n));
         Ok((k, addr, n))
     }
 
-    /// Plans one `HwRtCopy` call. A clone names the source's structure at the destination (the
-    /// content is immutable: a later build of either makes a new structure). A compacting copy
-    /// gets a compacted structure when the source's compacted size is known, else the source's.
+    /// Plans one `HwRtCopy` call (the title's builder's copy). A compacting copy gets a compacted
+    /// structure when the source's compacted size is known, else the source's; any other mode does
+    /// nothing, as the console's builder.
     #[allow(clippy::too_many_arguments)]
-    pub fn plan_copy(&mut self, g: &Gpu, dest: u64, src: u64, mode: u32, position: u64) -> RtRecord {
+    pub fn plan_copy(&mut self, sp: &mut Space<'_>, dest: u64, src: u64, mode: u32, position: u64) -> RtRecord {
         let mut rec = RtRecord::default();
-        // D3D12 modes: 0 clone, 1 compact (2-4 are tools' modes).
-        let Some(s) = self.book.named(src).filter(|_| mode <= 1) else {
+        // The console's builder copies for the compacting mode only: its copy entry point does
+        // nothing for any other mode (clone, the tools' modes), and the destination keeps what it
+        // held (the builder library, read-only analysis: docs/xuma/audit/stream-rt.md, RT-E2).
+        if mode != 1 {
+            self.stats.copies_other_mode += 1;
+            return rec;
+        }
+        let Some(s) = self.book.named(src) else {
             self.stats.copies_refused += 1;
-            self.refuse(|| format!("copy mode {mode} of {src:#x}: no structure there or a tools' mode"));
+            self.refuse(|| format!("compacting copy of {src:#x}: no structure there"));
             // The destination's former content is not what the title asked for any more.
             self.forget(dest, &mut rec.table);
             return rec;
         };
         self.stats.copies += 1;
         let mut named = s;
-        if mode == 1 && !self.book.slot(s).top {
+        if !self.book.slot(s).top {
             self.stats.compactions_asked += 1;
-            match self.compacted(g, s) {
+            match self.compacted(sp, s) {
                 Ok(Some((c, from, to))) => {
                     rec.compactions.push((from, to));
+                    // The compacted copy holds what the source holds (a compaction changes no
+                    // traversal result), from the copy on: every address naming the source names
+                    // the copy, as our own compaction does, and the source goes once nothing
+                    // holds it. The title lets the source's memory go after its compacting copy;
+                    // the source's name kept the uncompacted structure alive on the card
+                    // (xr76: 699 compactions of ours asked again of such sources, refused).
+                    self.book.replace(s, c, self.value);
                     named = c;
                 }
                 Ok(None) => self.stats.compactions_deferred += 1,
@@ -1041,23 +1268,16 @@ impl Rt {
     /// A compacted copy of bottom level `s` (its size known from its query): the new structure,
     /// the copy's source and destination; `None` while the size is not known yet.
     #[allow(clippy::type_complexity)]
-    fn compacted(&mut self, g: &Gpu, s: Sid) -> Result<Option<(Sid, vk::AccelerationStructureKHR, vk::AccelerationStructureKHR)>, String> {
+    fn compacted(&mut self, sp: &mut Space<'_>, s: Sid) -> Result<Option<(Sid, vk::AccelerationStructureKHR, vk::AccelerationStructureKHR)>, String> {
         // `XUMA_RT_COMPACT` (A/B): `0` none (a compacting copy names the source), `title` only
         // the title's compacting copies, `own` only ours; default both.
         if !compaction_allowed(self.compacting_own) {
             return Ok(None);
         }
+        // One compacted copy per structure, by construction: a compacted copy has no size query,
+        // and a compacted source is named by nothing after its copy (`Book::replace`). A second
+        // compaction of one source lost the device in every run that made one (xr10-xr18).
         let Some(size) = self.hosts[&s].compacted else { return Ok(None) };
-        // One compacted copy per structure: a second compaction of the same source (the title's,
-        // then ours of what stays named at the source) lost the device in every run that made
-        // both (xr10-xr18; each kind alone ran clean). The source is the title's to let go.
-        if self.hosts[&s].compacted_from {
-            if !std::env::var("XUMA_RT_COMPACT_REPEAT").is_ok_and(|v| v == "1") {
-                self.stats.compactions_repeated += 1;
-                return Ok(None);
-            }
-            self.stats.compactions_repeated_made += 1;
-        }
         // The size the query gave: above zero and at most the structure's own.
         if size == 0 || size > self.hosts[&s].storage.2 {
             self.stats.compactions_bad_size += 1;
@@ -1065,8 +1285,7 @@ impl Rt {
             self.refuse(|| format!("compacted size {size} for a structure of {own}"));
             return Ok(None);
         }
-        let c = self.create(g, size, false, true)?;
-        self.hosts.get_mut(&s).unwrap().compacted_from = true;
+        let c = self.create(sp, size, false, true)?;
         let (from, to) = (self.hosts[&s].accel, self.hosts[&c].accel);
         self.stats.compacted_saved += self.hosts[&s].storage.2.saturating_sub(size);
         Ok(Some((c, from, to)))
@@ -1074,14 +1293,14 @@ impl Rt {
 
     /// The front's own maintenance for the next setup (`compacting_own` set while it runs): bottom levels unchanged long enough
     /// compacted in place of themselves (every address naming one names the compacted copy).
-    pub fn maintenance(&mut self, g: &Gpu) -> RtRecord {
+    pub fn maintenance(&mut self, sp: &mut Space<'_>) -> RtRecord {
         let mut rec = RtRecord::default();
         self.compacting_own = true;
         for s in std::mem::take(&mut self.due) {
             if !self.hosts.contains_key(&s) || self.book.slot(s).names == 0 {
                 continue;
             }
-            match self.compacted(g, s) {
+            match self.compacted(sp, s) {
                 Ok(Some((c, from, to))) => {
                     rec.compactions.push((from, to));
                     self.book.replace(s, c, self.value);
@@ -1135,6 +1354,14 @@ impl Rt {
             }
             self.stats.narrowed += 1;
         }
+        let free = &mut self.free_serial;
+        self.serial_pending.retain(|&(v, q)| {
+            let keep = v > done;
+            if !keep {
+                free.push(q);
+            }
+            keep
+        });
         let released = self.book.collect(done);
         for s in released.structures {
             self.destroy(s);
@@ -1157,11 +1384,7 @@ impl Rt {
                 umem::loud::fail("xuma-render RT: the books' counts disagree with what holds them", || format!("round {}: {}", self.round, bad.iter().take(6).cloned().collect::<Vec<_>>().join("; ")));
             }
         }
-        for k in released.snapshots {
-            if let Some((b, _)) = self.snapshot_buffers.remove(&k) {
-                g.destroy(b);
-            }
-        }
+        // (Released snapshots hold no memory of their own: their table was a lease of a round.)
         for e in released.entries {
             // The entry's address is the empty top level's since its release was recorded and that
             // completed: the key goes, the entry is free for another address.
@@ -1171,6 +1394,8 @@ impl Rt {
         }
         let pressure = umem::budget::for_device(g.dev.handle()).is_some_and(|a| a.room(umem::Kind::Vram) < 256 << 20);
         self.stats.bytes_given_back += self.heap.trim(g, pressure);
+        self.stats.host_chunks = self.heap.host_chunks;
+        self.stats.reclaimed_chunks = self.heap.reclaimed_chunks;
         // SAFETY: host-coherent counters the shader adds to; read as they are now.
         let c = unsafe { std::slice::from_raw_parts(self.counters.ptr.cast::<u32>(), 5) };
         for k in 0..4 {
@@ -1216,6 +1441,11 @@ impl Rt {
     /// Host structures alive (named, held or in flight).
     pub fn structures(&self) -> usize {
         self.hosts.len()
+    }
+
+    /// The size of the host structure a console address names (tests and probes).
+    pub fn host_size(&self, dest: u64) -> Option<u64> {
+        self.book.named(dest).and_then(|s| self.hosts.get(&s)).map(|h| h.storage.2)
     }
 
     /// A console address's host structure device address (tests and probes).
@@ -1269,6 +1499,10 @@ impl RtRecord {
                 barrier(S::COMPUTE_SHADER, A::SHADER_WRITE, S::ACCELERATION_STRUCTURE_BUILD_KHR, A::SHADER_READ | A::ACCELERATION_STRUCTURE_READ_KHR);
                 mark(phase::RT_INPUTS, true);
             }
+            // An update in place writes a structure earlier work may still trace: those reads first.
+            if self.builds.iter().any(|b| b.src != vk::AccelerationStructureKHR::null() && b.src == b.dst) {
+                barrier(S::ALL_COMMANDS, A::NONE, S::ACCELERATION_STRUCTURE_BUILD_KHR, A::ACCELERATION_STRUCTURE_READ_KHR | A::ACCELERATION_STRUCTURE_WRITE_KHR);
+            }
             for top in [false, true] {
                 let builds: Vec<&AsBuild> = self.builds.iter().filter(|b| b.top == top).collect();
                 if builds.is_empty() {
@@ -1282,7 +1516,8 @@ impl RtRecord {
                         vk::AccelerationStructureBuildGeometryInfoKHR::default()
                             .ty(if top { vk::AccelerationStructureTypeKHR::TOP_LEVEL } else { vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL })
                             .flags(b.flags)
-                            .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
+                            .mode(if b.src == vk::AccelerationStructureKHR::null() { vk::BuildAccelerationStructureModeKHR::BUILD } else { vk::BuildAccelerationStructureModeKHR::UPDATE })
+                            .src_acceleration_structure(b.src)
                             .dst_acceleration_structure(b.dst)
                             .geometries(g)
                             .scratch_data(vk::DeviceOrHostAddressKHR { device_address: b.scratch })
@@ -1300,7 +1535,24 @@ impl RtRecord {
                     dev.cmd_reset_query_pool(cb, ctx.queries, q, 1);
                     ctx.accel.cmd_write_acceleration_structures_properties(cb, &[b.dst], vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR, ctx.queries, q);
                 }
+                for b in builds.iter().filter(|b| b.serial.is_some()) {
+                    let q = b.serial.unwrap();
+                    dev.cmd_reset_query_pool(cb, ctx.serial_queries, q, 1);
+                    ctx.accel.cmd_write_acceleration_structures_properties(cb, &[b.dst], vk::QueryType::ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR, ctx.serial_queries, q);
+                }
                 mark(p, true);
+            }
+            // Postbuild answers from the size queries just written, into the title's addresses: the
+            // copy waits for the query results; the title reads them on the GPU or after its fence.
+            if self.queried.iter().any(|q| q.at.is_some()) {
+                barrier(S::ACCELERATION_STRUCTURE_BUILD_KHR, A::NONE, S::COPY, A::TRANSFER_WRITE);
+                for q in &self.queried {
+                    if let Some((buf, off)) = q.at {
+                        let pool = if q.serial { ctx.serial_queries } else { ctx.queries };
+                        dev.cmd_copy_query_pool_results(cb, pool, q.query, 1, buf, off, 8, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT);
+                    }
+                }
+                barrier(S::COPY, A::TRANSFER_WRITE, S::PRE_RASTERIZATION_SHADERS | S::FRAGMENT_SHADER | S::COMPUTE_SHADER | S::COPY | S::HOST, A::SHADER_READ | A::TRANSFER_READ | A::HOST_READ);
             }
             if !self.compactions.is_empty() {
                 mark(phase::RT_COMPACT, false);
@@ -1336,7 +1588,8 @@ impl RtRecord {
 
 #[cfg(test)]
 mod tests {
-    use super::FreeList;
+    use super::{FreeList, Geom, shape};
+    use ash::vk;
 
     /// Random allocations and frees: no two live ranges overlap, every free of a live range is
     /// taken, a double free is refused, and the list is empty once all is given back.
@@ -1430,5 +1683,104 @@ mod tests {
             assert!(f.free(at, n));
         }
         assert!(f.is_empty());
+    }
+
+    /// An update repeats its source's shape: new data addresses keep it, any change Vulkan's
+    /// update rules forbid (flags, a highest vertex, a primitive count, an index or a transform
+    /// appearing, a box stride, a geometry more) gives another.
+    #[test]
+    fn an_update_shape_ignores_addresses_and_sees_every_rule() {
+        type F = vk::BuildAccelerationStructureFlagsKHR;
+        let f = F::ALLOW_UPDATE | F::ALLOW_DATA_ACCESS;
+        let tri = |vertices: u64, max_vertex: u32, indices: u64, transform: u64| Geom::Triangles { flags: 1, vertices, max_vertex, indices, transform };
+        let base = shape(f, &[tri(0x1000, 99, 0x2000, 0), Geom::Aabbs { flags: 0, data: 0x3000, stride: 24 }], &[30, 4]);
+        assert_eq!(base, shape(f, &[tri(0x9000, 99, 0xa000, 0), Geom::Aabbs { flags: 0, data: 0xb000, stride: 24 }], &[30, 4]), "new data, same shape");
+        for other in [
+            shape(f | F::PREFER_FAST_TRACE, &[tri(0x1000, 99, 0x2000, 0), Geom::Aabbs { flags: 0, data: 0x3000, stride: 24 }], &[30, 4]),
+            shape(f, &[tri(0x1000, 98, 0x2000, 0), Geom::Aabbs { flags: 0, data: 0x3000, stride: 24 }], &[30, 4]),
+            shape(f, &[tri(0x1000, 99, 0x2000, 0), Geom::Aabbs { flags: 0, data: 0x3000, stride: 24 }], &[31, 4]),
+            shape(f, &[tri(0x1000, 99, 0, 0), Geom::Aabbs { flags: 0, data: 0x3000, stride: 24 }], &[30, 4]),
+            shape(f, &[tri(0x1000, 99, 0x2000, 0x4000), Geom::Aabbs { flags: 0, data: 0x3000, stride: 24 }], &[30, 4]),
+            shape(f, &[tri(0x1000, 99, 0x2000, 0), Geom::Aabbs { flags: 0, data: 0x3000, stride: 32 }], &[30, 4]),
+            shape(f, &[tri(0x1000, 99, 0x2000, 0), Geom::Aabbs { flags: 2, data: 0x3000, stride: 24 }], &[30, 4]),
+            shape(f, &[tri(0x1000, 99, 0x2000, 0)], &[30]),
+        ] {
+            assert_ne!(base, other);
+        }
+    }
+
+    /// An update's source lives until the submission that reads it completed, though no address
+    /// names it any more (the update's destination took its address).
+    #[test]
+    fn an_update_source_lives_until_its_reader_completed() {
+        let mut b = crate::rt_book::Book::new(4096);
+        let src = b.create(false, 1);
+        b.name(0x1000, src, 1);
+        let dst = b.create(false, 5);
+        b.used(src, 5);
+        b.name(0x1000, dst, 5);
+        assert!(b.collect(4).structures.is_empty(), "submission 5 reads the source");
+        assert_eq!(b.collect(5).structures, vec![src]);
+    }
+
+    /// The placement order: the card, the card after a reclaim that made room, the PC's memory,
+    /// refused; the reclaimer is asked only when the card refused, the PC only when it did not help.
+    #[test]
+    fn an_rt_chunk_goes_to_the_card_then_reclaims_then_the_pc() {
+        use super::{Placed, place_chunk};
+        use std::cell::Cell;
+        let (cards, rooms, pcs) = (Cell::new(0), Cell::new(0), Cell::new(0));
+        // (card answers in order, reclaim helps, pc has room) -> placed
+        for (answers, helps, pc_ok, want) in [
+            (vec![true], false, true, Some(Placed::Card)),
+            (vec![false, true], true, true, Some(Placed::CardReclaimed)),
+            (vec![false], false, true, Some(Placed::Pc)),
+            (vec![false, false], true, true, Some(Placed::Pc)),
+            (vec![false], false, false, None),
+        ] {
+            cards.set(0);
+            rooms.set(0);
+            pcs.set(0);
+            let got = place_chunk(
+                || {
+                    let k = cards.get();
+                    cards.set(k + 1);
+                    answers[k].then_some(1u8)
+                },
+                || {
+                    rooms.set(rooms.get() + 1);
+                    helps
+                },
+                || {
+                    pcs.set(pcs.get() + 1);
+                    pc_ok.then_some(2u8)
+                },
+            );
+            assert_eq!(got.map(|g| g.1), want, "{answers:?} {helps} {pc_ok}");
+            assert_eq!(cards.get(), answers.len(), "the card asked again only after a reclaim that helped");
+            assert_eq!(rooms.get(), usize::from(!answers[0]));
+            assert_eq!(pcs.get(), usize::from(want.is_none() || want == Some(Placed::Pc)));
+        }
+    }
+
+    /// The postbuild answers of a built structure: a compactable bottom level's compacted size from
+    /// its query; current size, and the compacted size of a structure built without compaction,
+    /// its own size; serialization from one query slot with its bottom-level pointers; other kinds
+    /// counted, not answered.
+    #[test]
+    fn postbuild_answers_come_from_the_built_structure() {
+        use super::{RtRecord, answers};
+        let b = frame::hwrt::Build { postbuild: vec![(0x100, 0), (0x108, 3), (0x110, 2), (0x120, 0x10)], ..Default::default() };
+        let mut rec = RtRecord::default();
+        let mut slots = vec![9u32];
+        let (unknown, slot) = answers(&b, 4096, Some(5), || slots.pop(), 3, &mut rec);
+        assert_eq!((unknown, slot), (1, Some(9)));
+        assert_eq!(rec.queried.iter().map(|q| (q.address, q.serial, q.query)).collect::<Vec<_>>(), vec![(0x100, false, 5), (0x110, true, 9)]);
+        assert_eq!(rec.postbuild, vec![(0x108, 4096), (0x118, 3)]);
+        // Built without compaction: the compacted size is its size.
+        let mut rec = RtRecord::default();
+        answers(&frame::hwrt::Build { postbuild: vec![(0x100, 0)], ..Default::default() }, 2048, None, || None, 0, &mut rec);
+        assert!(rec.queried.is_empty());
+        assert_eq!(rec.postbuild, vec![(0x100, 2048)]);
     }
 }

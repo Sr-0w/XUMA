@@ -241,6 +241,8 @@ pub fn any() -> bool {
 
 /// See [`Ledger::sync_written_end`], on the process's ledger.
 pub fn written_end(owner: u64) {
+    // Its pages' read guards go with the next arming of what is still ahead.
+    RELEASES.fetch_add(1, Ordering::AcqRel);
     with(|l| l.sync_written_end(owner));
 }
 
@@ -276,6 +278,52 @@ pub fn owed_pages(numbers: &[u64], offset: u64, len: u64) -> Vec<Owed> {
 /// See [`Ledger::sync_state`], on the process's ledger.
 pub fn state(at: u64) -> State {
     ledger::lock().sync_state(at)
+}
+
+/// Where the title sees the bytes of `pages` now: (address, bytes) runs at every address that
+/// shows each page ([`Ledger::views_of_run`] per page), in address order.
+pub fn views_of_pages(pages: &[Owed]) -> Vec<(u64, u64)> {
+    let l = ledger::lock();
+    let mut out: Vec<(u64, u64)> = pages.iter().flat_map(|p| l.views_of_run(&[p.number], u64::from(p.offset), u64::from(p.len))).collect();
+    out.sort_unstable();
+    out
+}
+
+/// The PE side's read guards (M18, xuma-gpu-vk watch/readguard.rs): given every view of the pages
+/// of a copy that is ahead of its title memory, it takes their CPU access away until a read or a
+/// write is synchronised. Set once by the PE side; unset in processes without it (tests).
+static READ_HOOK: std::sync::OnceLock<fn(&[(u64, u64)])> = std::sync::OnceLock::new();
+/// Counts the times pages armed for reads were given back (a synchronised read, a mark that
+/// ended): the renderer arms its copies again after a change of it.
+static RELEASES: AtomicU64 = AtomicU64::new(0);
+
+/// Sets the read-guard hook (once).
+pub fn set_read_hook(f: fn(&[(u64, u64)])) {
+    let _ = READ_HOOK.set(f);
+}
+
+/// See [`RELEASES`].
+pub fn releases() -> u64 {
+    RELEASES.load(Ordering::Acquire)
+}
+
+/// A read guard was given back (the PE side, after the synchronisation of a read).
+pub fn read_released() {
+    RELEASES.fetch_add(1, Ordering::AcqRel);
+}
+
+/// The copy `owner` marked (`sync_written`) is ahead of its title memory: every view of its pages
+/// is armed for reads (the hook), so that a CPU read waits for its write-back (C3, C8.7).
+pub fn read_guard(owner: u64) {
+    let Some(hook) = READ_HOOK.get() else { return };
+    let views: Vec<(u64, u64)> = {
+        let l = ledger::lock();
+        let numbers = l.sync.owners.get(&owner).cloned().unwrap_or_default();
+        numbers.iter().flat_map(|&n| l.views_of_run(&[n], 0, PAGE)).collect()
+    };
+    if !views.is_empty() {
+        hook(&views);
+    }
 }
 
 /// See [`Ledger::views_at`], on the process's ledger.

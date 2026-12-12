@@ -102,7 +102,7 @@ pub(super) fn cut_parts(calls: &[Rec]) -> Vec<(Vec<ValueWait>, Cut)> {
     let mut waits_slotless = true;
     for i in reset as u32 + 1..close as u32 {
         match &decoded[i as usize] {
-            Some(Call::WaitValue { address, op, value }) | Some(Call::WaitValue64 { address, op, value }) => {
+            Some(Call::WaitValue { address, op, value, .. }) | Some(Call::WaitValue64 { address, op, value }) => {
                 let w = ValueWait { address: *address, op: *op, value: *value, wide: matches!(decoded[i as usize], Some(Call::WaitValue64 { .. })) };
                 if !calls[i as usize].slots.is_empty() {
                     waits_slotless = false;

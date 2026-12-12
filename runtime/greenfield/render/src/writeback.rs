@@ -38,10 +38,23 @@ pub struct WritebackStats {
 pub struct Writebacks {
     pipeline: vk::Pipeline,
     layout: vk::PipelineLayout,
-    runs: HashMap<RunsKey, (Buffer, u32), BuildHasherDefault<Fx>>,
+    runs: HashMap<RunsKey, (Buffer, u32, Vec<u64>), BuildHasherDefault<Fx>>,
     staging: RetireQueue<Buffer>,
     pub stats: WritebackStats,
     pub first_refusal: Option<String>,
+}
+
+/// The packed runs of `all` ([`swapped_runs`]) whose title bytes meet a range of `part` (byte ranges
+/// from the texture's start): the write-back of the bytes a CPU write is about to land on.
+pub fn runs_meeting(all: &[u64], part: &[(u64, u64)]) -> Vec<u64> {
+    all.chunks_exact(2)
+        .filter(|r| {
+            let (tiled, bytes) = (r[1], (r[0] >> 40) << 2);
+            part.iter().any(|&(a, n)| a < tiled + bytes && tiled < a + n)
+        })
+        .flatten()
+        .copied()
+        .collect()
 }
 
 /// The runs of `info` for a write-back, packed for `detile.comp`: for each run of the fill
@@ -71,7 +84,7 @@ impl Writebacks {
         let words: Vec<u32> = DETILE_SPV.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
         // SAFETY: object creation on a live device; the module goes once the pipeline is made.
         unsafe {
-            let push = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::ALL).offset(0).size(28)];
+            let push = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::ALL).offset(0).size(crate::fill::PUSH as u32)];
             let layout = g.dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&push), None).map_err(|e| format!("write-back layout: {e}"))?;
             let module = g.dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None).map_err(|e| format!("write-back module: {e}"))?;
             let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
@@ -92,6 +105,14 @@ impl Writebacks {
     /// memory at `address`, laid out as `info` says; `use_value`: the timeline value of the
     /// submission that carries the tape. False (counted) when it cannot be written back.
     pub fn record(&mut self, g: &Gpu, tape: &mut Tape, image: vk::Image, info: &TextureInfo, address: u64, use_value: u64) -> bool {
+        self.record_part(g, tape, image, info, address, use_value, None)
+    }
+
+    /// [`Writebacks::record`] of only the runs that meet `part` (byte ranges of the texture's title
+    /// memory, from its start): a CPU write about to land on some pages needs those bytes in title
+    /// memory, not the whole texture. `None`: every run.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_part(&mut self, g: &Gpu, tape: &mut Tape, image: vk::Image, info: &TextureInfo, address: u64, use_value: u64, part: Option<&[(u64, u64)]>) -> bool {
         if info.contents_bytes == 0 || info.subresources.is_empty() {
             return self.refuse("no contents", info);
         }
@@ -107,9 +128,26 @@ impl Writebacks {
             };
             // SAFETY: a mapped buffer of at least `bytes` bytes, not yet read by the GPU.
             unsafe { b.write(0, std::slice::from_raw_parts(packed.as_ptr().cast::<u8>(), bytes as usize)) };
-            self.runs.insert(key, (b, (packed.len() / 2) as u32));
+            self.runs.insert(key, (b, (packed.len() / 2) as u32, packed));
         }
-        let (runs, count) = self.runs.get(&key).map(|(b, n)| (b.addr, *n)).expect("just made");
+        let (mut runs, mut count) = self.runs.get(&key).map(|(b, n, _)| (b.addr, *n)).expect("just made");
+        // Only the runs that meet `part`, in a table of their own (retired with the staging).
+        let mut part_table = None;
+        if let Some(part) = part {
+            let all = &self.runs[&key].2;
+            let kept = runs_meeting(all, part);
+            if kept.is_empty() {
+                return true;
+            }
+            let bytes = kept.len() as u64 * 8;
+            let Ok(b) = g.buffer(umem::budget::Account::Staging, bytes, vk::BufferUsageFlags::STORAGE_BUFFER, Place::Upload) else {
+                return self.refuse("no memory for the runs", info);
+            };
+            // SAFETY: a mapped buffer of `bytes` bytes, not yet read by the GPU.
+            unsafe { b.write(0, std::slice::from_raw_parts(kept.as_ptr().cast::<u8>(), bytes as usize)) };
+            (runs, count) = (b.addr, (kept.len() / 2) as u32);
+            part_table = Some(b);
+        }
         let Ok(staging) = g.buffer(umem::budget::Account::Staging, info.contents_bytes, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST, Place::Device) else {
             return self.refuse("no staging memory", info);
         };
@@ -132,11 +170,8 @@ impl Writebacks {
         tape.copy_from_image(image, staging.buf, &regions);
         tape.barrier(&[MemBarrier { src_stage: S::COPY, src_access: A::TRANSFER_WRITE, dst_stage: S::COMPUTE_SHADER, dst_access: A::SHADER_STORAGE_READ | A::SHADER_STORAGE_WRITE }], &[]);
         let dst = g.mem.device_bias() + address;
-        let mut push = [0u8; 28];
-        push[0..8].copy_from_slice(&staging.addr.to_le_bytes());
-        push[8..16].copy_from_slice(&dst.to_le_bytes());
-        push[16..24].copy_from_slice(&runs.to_le_bytes());
-        push[24..28].copy_from_slice(&count.to_le_bytes());
+        // The detile pass's push block (fill.rs `detile_push`: the one layout of the shader).
+        let push = crate::fill::detile_push(staging.addr, dst, runs, 0, 0, count);
         tape.op(Op::BindPipeline { point: vk::PipelineBindPoint::COMPUTE, pipeline: self.pipeline });
         tape.push_constants(self.layout, 0, &push);
         tape.op(Op::Dispatch { x: count.div_ceil(64), y: 1, z: 1 });
@@ -145,6 +180,9 @@ impl Writebacks {
         self.stats.written_back += 1;
         self.stats.bytes += info.contents_bytes;
         self.staging.push(use_value, staging);
+        if let Some(b) = part_table {
+            self.staging.push(use_value, b);
+        }
         true
     }
 
@@ -186,6 +224,22 @@ mod tests {
             assert!(all, "{}x{} fmt {} tiling {:?}", i.width, i.height, i.format, i.tiling);
             assert!(covered.iter().filter(|c| **c).count() as u64 >= i.contents_bytes, "every texel is written");
         }
+    }
+
+    /// A partial write-back takes the runs whose title bytes meet the written pages, and only
+    /// those; together the parts are the whole.
+    #[test]
+    fn a_partial_write_back_takes_the_runs_of_the_pages() {
+        let i = info(28, 0, 1, 1, 0);
+        let all = swapped_runs(&i).unwrap();
+        let total = i.tiled_bytes.unwrap();
+        assert_eq!(runs_meeting(&all, &[(0, total)]), all);
+        assert!(runs_meeting(&all, &[(total, 0x1000)]).is_empty());
+        let first = runs_meeting(&all, &[(0, 0x1000)]);
+        assert!(!first.is_empty() && first.len() < all.len());
+        assert!(first.chunks_exact(2).all(|r| r[1] < 0x1000));
+        let rest = runs_meeting(&all, &[(0x1000, total - 0x1000)]);
+        assert_eq!(first.len() + rest.len(), all.len(), "a run lies in one page or the other");
     }
 
     #[test]

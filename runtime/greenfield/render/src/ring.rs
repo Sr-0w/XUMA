@@ -55,6 +55,47 @@ impl Ring {
         Ok((i, 0))
     }
 
+    /// [`Ring::alloc`] for work the round needs, under the budget authority (the RT rings): a new
+    /// chunk goes to its place within the limit, then there after the reclaimer made room, then to
+    /// the PC's memory, else the allocation is refused; never past the limit
+    /// (`rt::place_chunk`). Only rings of plain usages and any memory type take this path.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn alloc_within(&mut self, sp: &mut crate::rt::Space<'_>, size: u64, align: u64, type_bits: u32, value: u64, done: u64) -> Result<(usize, u64), String> {
+        debug_assert!(self.extra.is_empty() && type_bits == u32::MAX, "a ring under the budget takes plain usages, any memory type");
+        let align = align.max(16);
+        if self.cur != usize::MAX {
+            let at = self.used.next_multiple_of(align);
+            if at + size <= self.chunks[self.cur].0.size {
+                self.used = at + size;
+                self.chunks[self.cur].1 = value;
+                return Ok((self.cur, at));
+            }
+        }
+        let need = size.max(self.chunk);
+        let reuse = (0..self.chunks.len()).find(|&i| i != self.cur && self.chunks[i].1 <= done && self.chunks[i].0.size >= need);
+        let i = match reuse {
+            Some(i) => i,
+            None => {
+                // (The RT rings: build inputs, scratch, jobs and instance tables, charged as such.)
+                let (g, account, usage, place) = (sp.g, umem::budget::Account::RtScratch, self.usage, self.place);
+                let room = &mut *sp.room;
+                let why = std::cell::RefCell::new(String::new());
+                let (b, _) = crate::rt::place_chunk(
+                    || g.buffer_within(account, need, usage, place).map_err(|e| *why.borrow_mut() = e).ok().flatten(),
+                    || room(umem::Kind::Vram, need),
+                    || g.buffer_within(account, need, usage, Place::Host).map_err(|e| *why.borrow_mut() = e).ok().flatten(),
+                )
+                .ok_or_else(|| format!("{}: {need} B: no room on the card after the reclaimer, none in the PC's memory {}", self.account, why.borrow()))?;
+                self.chunks.push((b, 0));
+                self.chunks.len() - 1
+            }
+        };
+        self.cur = i;
+        self.used = size;
+        self.chunks[i].1 = value;
+        Ok((i, 0))
+    }
+
     pub(crate) fn buffer(&self, i: usize) -> &Buffer {
         &self.chunks[i].0
     }

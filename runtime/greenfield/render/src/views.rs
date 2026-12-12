@@ -98,6 +98,8 @@ pub struct ViewCache {
     /// Per entry: the generation whose descriptor its slot holds (`NONE`: null).
     entry_made: Vec<u32>,
     inline: FxMap<[u32; 3], Inline>,
+    /// The words of each inline slot (`inline` by slot): letting slots go costs what leaves.
+    inline_words: FxMap<u32, [u32; 3]>,
     arena: SlotArena,
     /// Entries whose view could not be made yet (`retry_pending`).
     pending: Vec<u32>,
@@ -130,6 +132,7 @@ impl ViewCache {
             entry_count,
             entry_made: Vec::new(),
             inline: FxMap::default(),
+            inline_words: FxMap::default(),
             arena: SlotArena::new(inline_base, inline_count),
             pending: Vec::new(),
             stats: Stats::default(),
@@ -299,6 +302,7 @@ impl ViewCache {
             return Lookup::NotNow;
         }
         self.inline.insert(words, Inline { slot, last_use: use_value });
+        self.inline_words.insert(slot, words);
         self.stats.inline_made += 1;
         Lookup::Slot(slot)
     }
@@ -322,6 +326,7 @@ impl ViewCache {
             return None;
         }
         self.inline.insert(words, Inline { slot, last_use: u64::MAX });
+        self.inline_words.insert(slot, words);
         self.stats.inline_made += 1;
         Some(slot)
     }
@@ -331,6 +336,7 @@ impl ViewCache {
     /// `last_use` (the last submitted) may have read the row before and still read the slot.
     pub fn release_placed(&mut self, words: [u32; 3], last_use: u64) {
         if let Some(e) = self.inline.remove(&words) {
+            self.inline_words.remove(&e.slot);
             self.arena.release(e.slot, last_use);
             self.stats.inline_let_go += 1;
         }
@@ -341,9 +347,11 @@ impl ViewCache {
     /// slots whose work the GPU completed (`completed`), each made null through `w` first.
     pub fn sweep(&mut self, idle_before: u64, completed: u64, w: &mut impl DescriptorWriter) {
         let arena = &mut self.arena;
+        let by_slot = &mut self.inline_words;
         let mut gone = 0;
         self.inline.retain(|_, e| {
             if e.last_use < idle_before {
+                by_slot.remove(&e.slot);
                 arena.release(e.slot, e.last_use);
                 gone += 1;
                 false
@@ -357,6 +365,24 @@ impl ViewCache {
             w.null(slot);
             *nulled += 1;
         });
+    }
+
+    /// Inline slots made null because the image they showed ended (images.rs): their views are
+    /// forgotten (made again from their words when next named) and the slots go back to the
+    /// arena once the GPU passed `last_use`. Kept, a later lookup of the same words found the null
+    /// slot (`stale_inline`, xr76).
+    pub fn forget_slots(&mut self, slots: &[u32], last_use: u64) {
+        if slots.is_empty() {
+            return;
+        }
+        // By the slots that leave (each slot shows one view's words): no walk of the cache.
+        for slot in slots {
+            let Some(words) = self.inline_words.remove(slot) else { continue };
+            if self.inline.remove(&words).is_some() {
+                self.arena.release(*slot, last_use);
+                self.stats.inline_let_go += 1;
+            }
+        }
     }
 
     /// Inline views alive (made and not let go).
@@ -504,6 +530,50 @@ mod tests {
         c.sweep(10, 9, &mut w);
         assert_eq!(w.nulls, [100], "free: it shows nothing");
         assert_eq!(c.inline_slot(other, v, 11, &mut w), Lookup::Slot(100));
+    }
+
+    /// An inline view whose image ended (its slot made null by the image's retirement) is
+    /// forgotten: the next lookup of its words makes it again, never finds the null slot (the
+    /// `stale_inline` of xr76).
+    #[test]
+    fn an_inline_view_whose_image_ended_is_made_again() {
+        let mut c = ViewCache::new(0, 8, 100, 2);
+        let mut w = Rec::default();
+        let words = [VIEW_TAG, 0x1234, 0x4000_0001];
+        let v = ViewRef::Constant { address: 0x1000, size: 256 };
+        assert_eq!(c.inline_slot(words, v, 5, &mut w), Lookup::Slot(100));
+        c.forget_slots(&[100], 6);
+        assert_eq!(c.inline_views(), 0);
+        assert_eq!(c.inline_slot(words, v, 7, &mut w), Lookup::Slot(101), "made again in another slot");
+        assert_eq!(w.writes, [100, 101]);
+        // The forgotten slot comes back once the GPU passed 6; nothing else is forgotten.
+        c.forget_slots(&[], 9);
+        c.sweep(0, 6, &mut w);
+        assert_eq!(w.nulls, [100]);
+        assert_eq!(c.inline_slot(words, v, 8, &mut w), Lookup::Slot(101));
+    }
+
+    /// Forgetting slots goes by the slots (the cache's slot index), and the index follows every
+    /// other way a view leaves (a sweep, a placed release): only the named slots' views go.
+    #[test]
+    fn forgetting_slots_takes_only_their_views_through_the_slot_index() {
+        let mut c = ViewCache::new(0, 8, 100, 8);
+        let mut w = Rec::default();
+        let v = ViewRef::Constant { address: 0x1000, size: 256 };
+        let words = |k: u32| [VIEW_TAG, 0x1000 + k, 0x4000_0001];
+        for k in 0..4 {
+            assert_eq!(c.inline_slot(words(k), v, 5, &mut w), Lookup::Slot(100 + k));
+        }
+        c.forget_slots(&[101, 103, 107], 6);
+        assert_eq!(c.inline_views(), 2);
+        assert_eq!(c.inline_words.len(), 2, "the index follows the views");
+        assert_eq!(c.inline_slot(words(0), v, 7, &mut w), Lookup::Slot(100), "untouched");
+        // A sweep lets the idle one go and the index with it; forgetting its slot then is nothing.
+        c.inline_slot(words(0), v, 20, &mut w);
+        c.sweep(10, 0, &mut w);
+        assert_eq!((c.inline_views(), c.inline_words.len()), (1, 1));
+        c.forget_slots(&[102], 21);
+        assert_eq!(c.stats.inline_let_go, 3);
     }
 
     /// A placed view's slot is pinned; released, it keeps its descriptor while the work

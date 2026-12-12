@@ -256,45 +256,10 @@ impl GraphicsState {
 
 
 
-    /// The input elements with their byte offsets worked out.
-    fn elements(&self) -> Vec<Input> {
-        let mut next = [0u32; 32];
-        self.inputs
-            .iter()
-            .map(|e| {
-                let slot = e.InputSlot.min(31) as usize;
-                let format = e.Format.0 as u32;
-                let bytes = crate::resource::element(format).map_or(0, |(b, _)| b as u32);
-                // An appended element starts at the next multiple of
-                // min(4, its size) after the previous one, where D3D12 (and
-                // vkd3d) place it; the host pipeline gets the title's
-                // descriptions, so the offsets read here must match.
-                let offset = if e.AlignedByteOffset == D3D12_APPEND_ALIGNED_ELEMENT {
-                    next[slot]
-                        .checked_next_multiple_of(bytes.clamp(1, 4))
-                        .unwrap_or(u32::MAX)
-                } else {
-                    e.AlignedByteOffset
-                };
-                next[slot] = offset.saturating_add(bytes);
-                Input {
-                    slot: slot as u32,
-                    offset,
-                    format,
-                    per_instance: e.InputSlotClass == D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA,
-                }
-            })
-            .collect()
+    /// Whether the pipeline reads per-vertex data (an input element of the per-vertex class).
+    fn per_vertex(&self) -> bool {
+        self.inputs.iter().any(|e| e.InputSlotClass != D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA)
     }
-}
-
-/// One input element: vertex buffer slot, byte offset, format.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Input {
-    pub(crate) slot: u32,
-    pub(crate) offset: u32,
-    pub(crate) format: u32,
-    pub(crate) per_instance: bool,
 }
 
 /// The console's own primitive topology types.
@@ -324,13 +289,12 @@ pub(crate) struct HostPipeline {
     pub(crate) mesh: bool,
     /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
-    pub(crate) inputs: Vec<Input>,
+    /// It reads per-vertex data (its vertex shader has per-vertex input elements).
+    pub(crate) per_vertex: bool,
     /// Has the geometry stage that completes the console's rectangles
     /// (`xuma_vkshader::emit::rect_list_gs`): its rectangle draws go out
     /// as the title gives them, three vertices a rectangle.
     pub(crate) rects: bool,
-    /// Its shaders, for reports.
-    pub(crate) name: String,
     /// What its stages read through tables, worked out at the first draw (`draw::ReadPlan`).
     pub(crate) read_plan: std::sync::OnceLock<crate::draw::ReadPlan>,
 }
@@ -375,9 +339,8 @@ impl HostPipeline {
             s.translated()?;
         }
         let bound: Vec<Stage> = stages.iter().map(|&s| Stage { shader: s.clone() }).collect();
-        let name = format!("{shaders:?}");
         if compute.is_some() || mesh.is_some() {
-            return Some(HostPipeline { compute: compute.is_some(), mesh: mesh.is_some(), stages: bound, inputs: Vec::new(), rects: false, name, read_plan: Default::default() });
+            return Some(HostPipeline { compute: compute.is_some(), mesh: mesh.is_some(), stages: bound, per_vertex: false, rects: false, read_plan: Default::default() });
         }
         let Some(g) = g else {
             return refuse("graphics state not kept (plain description)", shaders);
@@ -394,70 +357,6 @@ impl HostPipeline {
                 Err(e) => tracing::warn!(error = %e, ?shaders, "no rectangle geometry stage"),
             }
         }
-        Some(HostPipeline { compute: false, mesh: false, stages: bound, inputs: g.elements(), rects, name, read_plan: Default::default() })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn element(format: DXGI_FORMAT, offset: u32) -> D3D12_INPUT_ELEMENT_DESC {
-        D3D12_INPUT_ELEMENT_DESC {
-            SemanticName: PCSTR(c"TEXCOORD".as_ptr().cast()),
-            SemanticIndex: 0,
-            Format: format,
-            InputSlot: 0,
-            AlignedByteOffset: offset,
-            InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
-            InstanceDataStepRate: 0,
-        }
-    }
-
-    fn offsets(inputs: &[D3D12_INPUT_ELEMENT_DESC]) -> Vec<u32> {
-        let state = GraphicsState {
-            inputs: inputs.to_vec(),
-            ..GraphicsState::default()
-        };
-        state.elements().iter().map(|e| e.offset).collect()
-    }
-
-    /// An appended element after one of 1 or 2 bytes started right after
-    /// it; D3D12 aligns it to min(4, its size), so the rectangle expansion
-    /// read its vertices from the wrong bytes.
-    #[test]
-    fn appended_elements_are_aligned() {
-        const APPEND: u32 = D3D12_APPEND_ALIGNED_ELEMENT;
-        // RG8 (2 bytes) then RG32 float: 4, not 2.
-        let a = [
-            element(DXGI_FORMAT_R8G8_UNORM, 0),
-            element(DXGI_FORMAT_R32G32_FLOAT, APPEND),
-        ];
-        assert_eq!(offsets(&a), [0, 4]);
-        // R8 then R16 float: 2, not 1; then R8 packs right after it.
-        let b = [
-            element(DXGI_FORMAT_R8_UNORM, 0),
-            element(DXGI_FORMAT_R16_FLOAT, APPEND),
-            element(DXGI_FORMAT_R8_UNORM, APPEND),
-        ];
-        assert_eq!(offsets(&b), [0, 2, 4]);
-        // Already aligned layouts are unchanged.
-        let c = [
-            element(DXGI_FORMAT_R8G8B8A8_UNORM, 0),
-            element(DXGI_FORMAT_R32G32_FLOAT, APPEND),
-            element(DXGI_FORMAT_R32G32B32_FLOAT, APPEND),
-        ];
-        assert_eq!(offsets(&c), [0, 4, 12]);
-    }
-
-    /// An explicit offset near 4 GiB overflowed the next appended offset
-    /// (a panic in debug builds).
-    #[test]
-    fn a_huge_explicit_offset_does_not_overflow() {
-        let inputs = [
-            element(DXGI_FORMAT_R32G32B32A32_FLOAT, u32::MAX - 8),
-            element(DXGI_FORMAT_R32_FLOAT, D3D12_APPEND_ALIGNED_ELEMENT),
-        ];
-        let _ = offsets(&inputs);
+        Some(HostPipeline { compute: false, mesh: false, stages: bound, per_vertex: g.per_vertex(), rects, read_plan: Default::default() })
     }
 }

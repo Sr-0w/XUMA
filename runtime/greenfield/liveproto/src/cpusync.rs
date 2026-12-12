@@ -37,6 +37,10 @@ pub mod what {
     /// The writer of `token` reported its bytes: its copies are no longer open on its account.
     /// Not answered (nobody waits).
     pub const PUBLISHED: u64 = 2;
+    /// A read of the title's faulted on a page armed for reads (the copies over it are ahead of
+    /// it, docs/xuma/audit/memory.md M18): the copies are written back; nothing is opened.
+    /// Answered.
+    pub const READ: u64 = 3;
 }
 
 /// A `SYNC` event's request.

@@ -124,11 +124,6 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     Ok(shader)
 }
 
-/// The translator build's key in hex (the hardware RT notes in the cache folder are per build).
-pub(crate) fn build_hex() -> String {
-    build()[..8].iter().map(|b| format!("{b:02x}")).collect()
-}
-
 /// The cache entry's converter: the build and the container in, the
 /// encoded translation out. `ran` tells a miss from a hit.
 struct Translate<'a, F> {

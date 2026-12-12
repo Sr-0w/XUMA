@@ -397,7 +397,7 @@ pub fn build_graphics(dev: &ash::Device, cache: vk::PipelineCache, layout: vk::P
             modules.iter().for_each(|&m| dev.destroy_shader_module(m, None));
             let pipeline = r.map_err(|(_, e)| format!("graphics pipeline: {e}"))?[0];
             let stage_flags = stages.iter().fold(vk::ShaderStageFlags::empty(), |a, t| a | t.stage);
-            Ok(PipelineEntry { pipeline, layout, point: vk::PipelineBindPoint::GRAPHICS, push, threads: [1, 1, 1], vertex_slots, restart: g.strip_cut != 0, stages: stage_flags, cached })
+            Ok(PipelineEntry { pipeline, layout, point: vk::PipelineBindPoint::GRAPHICS, push, threads: [1, 1, 1], vertex_slots, restart: g.strip_cut != 0, stages: stage_flags, cached, stores: crate::stores::StoreSet::union(stages.iter().map(|t| &t.stores)) })
         }
     }
 }

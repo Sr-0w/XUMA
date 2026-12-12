@@ -34,7 +34,7 @@ const ALIAS_VIEW_TAG: u32 = u32::from_le_bytes(*b"xALV");
 const WRITTEN_OVER_KINDS: usize = 12;
 
 /// What makes two descriptions the same texels at one address.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct Shape {
     dimension: u32,
     width: u64,
@@ -80,6 +80,9 @@ pub(super) struct AliasStats {
     /// wrote. Here each has its own image, so the second one starts without it (rule 32 gap,
     /// counted with its first kinds in `written_over_kinds`).
     pub written_over: u64,
+    /// Placed records served by the image of a texture copy of the same texels at their address
+    /// (an object texture, or a placed texture of another description): copies not made.
+    pub copies_shared: u64,
 }
 
 #[derive(Default)]
@@ -94,6 +97,11 @@ pub(super) struct Aliases {
     shown: HashMap<u64, Shown>,
     /// Alias record -> the written texture it shows.
     target_of: HashMap<(u32, u32), u64>,
+    /// Texture copies of title memory (the GPU does not write them) by (address, shape): the
+    /// texture, the title's level its image starts at and its description. A placed view of the
+    /// same texels there is a view of that image (one texture, one image), not a second copy.
+    copy_at: HashMap<(u64, Shape), (u64, u32, ResourceDesc)>,
+    copy_of: HashMap<u64, (u64, Shape)>,
     next: u64,
     pub(super) stats: AliasStats,
     pub(super) first_mismatch: Option<String>,
@@ -136,6 +144,36 @@ impl Aliases {
         old
     }
 
+    /// Texture `id` (description `d`, image from the title's level `base`), a copy of the title
+    /// memory at `address` that the GPU does not write, holds those texels from now on (the
+    /// latest made there).
+    fn copy_made(&mut self, id: u64, address: u64, d: &ResourceDesc, base: u32) {
+        let Some(shape) = Shape::of(d).filter(|_| address != 0 && d.flags & 7 == 0) else { return };
+        if let Some(old) = self.copy_at.insert((address, shape), (id, base, *d)).map(|o| o.0).filter(|&o| o != id) {
+            self.copy_of.remove(&old);
+        }
+        self.copy_of.insert(id, (address, shape));
+    }
+
+    fn copy_forget(&mut self, id: u64) {
+        if let Some(k) = self.copy_of.remove(&id) {
+            if self.copy_at.get(&k).is_some_and(|c| c.0 == id) {
+                self.copy_at.remove(&k);
+            }
+        }
+    }
+
+    /// The texture copy a placed view of description `rd` at `address`, from the title's level
+    /// `first`, shows: same texels (shape), a format of the same class (a view of another format
+    /// of the image: it is made mutable), an image that holds the view's levels. Not the placed
+    /// texture of this very description (its own path).
+    fn copy_over(&self, address: u64, rd: &ResourceDesc, first: u32) -> Option<u64> {
+        let shape = Shape::of(rd)?;
+        let &(id, base, d) = self.copy_at.get(&(address, shape))?;
+        let same_texture = id & super::placed::PLACED_ID != 0 && d == *rd;
+        (base <= first && same_class(d.format, rd.format, shape.element.1) && !same_texture).then_some(id)
+    }
+
     /// Texture `id` went: no longer what its address shows.
     fn forget(&mut self, id: u64) {
         if let Some(a) = self.address_of.remove(&id) {
@@ -144,6 +182,28 @@ impl Aliases {
             }
         }
         self.stats.written = self.written_at.len() as u64;
+    }
+}
+
+/// Whether two DXGI formats of the same texel size may view one image: any two of the same size
+/// uncompressed (a mutable image), block-compressed ones of the same family only (BC1..BC7:
+/// typeless, UNORM, sRGB or signed of one kind).
+fn same_class(a: u32, b: u32, block: u32) -> bool {
+    let family = |f: u32| match f {
+        70..=84 => Some((f - 70) / 3),
+        94..=99 => Some(5 + (f - 94) / 3),
+        _ => None,
+    };
+    a == b || block <= 1 || family(a).is_some_and(|x| family(b) == Some(x))
+}
+
+impl Renderer {
+    /// Texture `id` is a copy of title memory (made or declared): placed views of its texels at
+    /// its address show its image.
+    pub(super) fn copy_noted(&mut self, id: u64, d: &ResourceDesc, address: Option<u64>, base: u32) {
+        if let Some(a) = address {
+            self.aliases.copy_made(id, a, d, base);
+        }
     }
 }
 
@@ -180,6 +240,8 @@ impl Renderer {
 
     /// Texture `id` went: the records that showed it leave the placed table.
     pub(super) fn written_gone(&mut self, id: u64) {
+        self.aliases.copy_forget(id);
+        self.t.twins.remove(&id);
         self.back_gone(id);
         self.aliases.forget(id);
         self.alias_end(id);
@@ -194,7 +256,7 @@ impl Renderer {
         }
         for v in shown.views {
             if let Some(k) = self.aliases.views.remove(&v) {
-                self.views.release_placed(k, self.serial);
+                self.placed_release_slot(k);
             }
         }
     }
@@ -205,7 +267,15 @@ impl Renderer {
     pub(super) fn placed_alias(&mut self, w0: u32, w1: u32, unordered: bool, resource: &[u32; 14], rest: &[u32; 14], address: u64) -> bool {
         let Some(rd) = super::placed::parse_resource(resource) else { return false };
         let target = match self.aliases.over(address, &rd) {
-            Over::Nothing => return false,
+            Over::Nothing => match self.aliases.copy_over(address, &rd, super::held::first_level(unordered, rest)) {
+                Some(id) => {
+                    self.aliases.stats.copies_shared += 1;
+                    // (A texture only declared is made now: the view names it.)
+                    self.images.ensure(&self.g, id);
+                    id
+                }
+                None => return false,
+            },
             Over::Mismatch(id) if id & super::placed::PLACED_ID != 0 => {
                 self.aliases.stats.mismatched_placed += 1;
                 self.back_reader(id);
@@ -271,6 +341,8 @@ impl Renderer {
 mod tests {
     use super::*;
 
+    const PLACED: u64 = super::super::placed::PLACED_ID | 3;
+
     fn desc(format: u32, flags: u32) -> ResourceDesc {
         ResourceDesc { dimension: 3, alignment: 0, width: 256, height: 128, depth_or_array: 1, mips: 1, format, samples: 1, quality: 0, layout: 0, flags }
     }
@@ -304,6 +376,34 @@ mod tests {
         let mut b = Aliases::default();
         b.written(8, 0x5000_0000, &ResourceDesc { mips: 0, ..desc(42, 4) });
         assert_eq!(b.over(0x5000_0000, &ResourceDesc { mips: 9, ..desc(67, 0) }), Over::Alias(8));
+    }
+
+    /// One texture, one image: a placed view of the same texels as a copy at its address (another
+    /// description of the same shape, a format of the same class, levels the image holds) shows
+    /// that copy's image; the placed texture of the very description keeps its own path.
+    #[test]
+    fn a_view_of_a_copys_texels_shows_its_image() {
+        let mut a = Aliases::default();
+        // An object copy, RGBA8 (28), 256x128.
+        a.copy_made(7, 0x4000_0000, &desc(28, 0), 0);
+        assert_eq!(a.copy_over(0x4000_0000, &desc(29, 0), 0), Some(7), "its sRGB description");
+        assert_eq!(a.copy_over(0x4000_0000, &desc(42, 0), 0), Some(7), "32-bit texels of another format");
+        assert_eq!(a.copy_over(0x4000_0000, &desc(10, 0), 0), None, "texels of another size");
+        assert_eq!(a.copy_over(0x4000_0000, &ResourceDesc { width: 128, ..desc(28, 0) }, 0), None);
+        assert_eq!(a.copy_over(0x4000_1000, &desc(28, 0), 0), None);
+        // Block-compressed: the same family only (BC7 98 and its sRGB 99; not BC6H 95).
+        let mut b = Aliases::default();
+        b.copy_made(PLACED, 0x5000_0000, &desc(98, 0), 2);
+        assert_eq!(b.copy_over(0x5000_0000, &desc(99, 0), 2), Some(PLACED));
+        assert_eq!(b.copy_over(0x5000_0000, &desc(95, 0), 2), None);
+        assert_eq!(b.copy_over(0x5000_0000, &desc(99, 0), 1), None, "level 1 is not in an image held from 2");
+        assert_eq!(b.copy_over(0x5000_0000, &desc(98, 0), 3), None, "the placed texture of this very description");
+        // Gone: nothing.
+        b.copy_forget(PLACED);
+        assert_eq!(b.copy_over(0x5000_0000, &desc(99, 0), 2), None);
+        // A texture the GPU writes is no copy.
+        a.copy_made(9, 0x6000_0000, &desc(28, 1), 0);
+        assert_eq!(a.copy_over(0x6000_0000, &desc(28, 0), 0), None);
     }
 
     /// The latest texture made at an address is what it shows; a texture gone shows nothing.

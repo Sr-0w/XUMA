@@ -56,11 +56,95 @@ pub struct EntryStats {
     pub constants: u64,
     pub structures: u64,
     pub unaligned_null: u64,
+    /// Raw and structured views off the alignment, read by address through the tables.
+    pub by_address: u64,
+    /// Buffer views with the console's strided-typed flag (rule 32, not translated).
+    pub strided_typed: u64,
     pub format_null: u64,
     pub textures: u64,
     pub textures_pending: u64,
-    pub samplers_pending: u64,
+    /// Sampler entries: their own slot in the resource heap reads null (the sampler heap's sync
+    /// serves them). A state, not a failure.
+    pub sampler_entries: u64,
     pub resource_missing: u64,
+    /// Views of no resource (a null resource with a description): the null descriptor, made.
+    pub null_resource: u64,
+}
+
+/// Where a buffer view's bytes are read from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Placement {
+    /// Its descriptor (and the tables).
+    Descriptor,
+    /// The tables alone: the view does not start on the device's alignment, and with direct
+    /// descriptors a raw or structured view is read and written by address from its very byte
+    /// (vkshader `buffer_view_by_address`; the console's buffer descriptor holds a byte address).
+    /// The old renderer did the same (vkback `bufview.rs` `write_buffer_at`).
+    ByAddress,
+    /// Nothing can show it: a typed view (the driver converts its texels) off the alignment.
+    Null,
+}
+
+/// The [`Placement`] of a buffer view at title address `at`.
+pub fn placement(at: u64, align: u64, access: &Access, direct: bool) -> Placement {
+    if at % align == 0 {
+        Placement::Descriptor
+    } else if direct && matches!(access, Access::Raw | Access::Structured(_)) {
+        Placement::ByAddress
+    } else {
+        Placement::Null
+    }
+}
+
+/// How a view is made in the heap, decided from its words alone (no device): the one place that
+/// maps every view kind and dimension to its descriptor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Plan<'a> {
+    /// The null descriptor: a shader or unordered view of no resource. The API makes a null
+    /// descriptor of a null resource with a description: every read returns zero, every write is
+    /// dropped. Vulkan's null descriptor (robustness2 `nullDescriptor`, required by the renderer)
+    /// is the same. It is made, not waiting: no resource will ever come for it.
+    NullResource,
+    /// A constant buffer view (address 0: the null view).
+    Constant { address: u64, size: u32 },
+    /// A buffer view of resource object `resource`, its description `desc`.
+    ResourceBuffer { class: BufferClass, resource: u64, desc: &'a [u32; 10] },
+    /// A buffer view of placed memory: its address, the resource's bytes, its description.
+    PlacedBuffer { class: BufferClass, address: u64, size: u64, desc: &'a [u32; 10] },
+    /// A ray-tracing structure view: walked by address, its address in the tables.
+    Structure(u64),
+    /// A texture view of image `resource`.
+    Texture { srv: bool, resource: u64, desc: Option<&'a [u32; 10]> },
+    /// A sampler entry: served by the sampler heap.
+    Sampler,
+    /// A texture view of placed memory: made by renderer/placed.rs (its image first, then the
+    /// view as an entry view of that image), never through this writer.
+    PlacedTexture,
+}
+
+/// The plan of `view` (module note).
+pub fn plan<'a>(view: &ViewRef<'a>) -> Plan<'a> {
+    match *view {
+        ViewRef::Constant { address, size } | ViewRef::Entry(&View::Constant { address, size }) => Plan::Constant { address, size },
+        // A structure's view names no resource (the API requires a null one): its address is in
+        // the description.
+        ViewRef::Entry(View::Shader { desc: Some(d), .. }) if d[1] == DIM_STRUCTURE => Plan::Structure(desc::structure(d)),
+        ViewRef::Entry(View::Shader { resource: 0, .. } | View::Unordered { resource: 0, .. }) => Plan::NullResource,
+        ViewRef::Entry(View::Shader { resource, desc: Some(d) }) if d[1] == DIM_BUFFER => Plan::ResourceBuffer { class: BufferClass::Srv, resource: *resource, desc: d },
+        ViewRef::Entry(View::Unordered { resource, desc: Some(d), .. }) if d[1] == DIM_BUFFER => Plan::ResourceBuffer { class: BufferClass::Uav, resource: *resource, desc: d },
+        ViewRef::Entry(View::Shader { resource, desc }) => Plan::Texture { srv: true, resource: *resource, desc: desc.as_ref() },
+        ViewRef::Entry(View::Unordered { resource, desc, .. }) => Plan::Texture { srv: false, resource: *resource, desc: desc.as_ref() },
+        ViewRef::Entry(View::Sampler(_) | View::ConsoleSampler(_)) => Plan::Sampler,
+        ViewRef::Placed { unordered, resource, rest, address } if resource[0] == DIM_BUFFER => {
+            let d: &[u32; 10] = rest[..10].try_into().expect("a placed description has 14 words");
+            if d[1] == DIM_STRUCTURE {
+                return Plan::Structure(address);
+            }
+            let size = u64::from(resource[4]) | u64::from(resource[5]) << 32;
+            Plan::PlacedBuffer { class: if unordered { BufferClass::Uav } else { BufferClass::Srv }, address, size, desc: d }
+        }
+        ViewRef::Placed { .. } | ViewRef::Entry(View::Placed { .. }) => Plan::PlacedTexture,
+    }
 }
 
 /// Writes views into the heap.
@@ -79,6 +163,12 @@ pub struct EntryWriter<'a> {
 impl EntryWriter<'_> {
     /// A buffer view over `[base, base + size)` of the title's memory.
     fn buffer(&mut self, slot: u32, class: BufferClass, base: u64, size: u64, format: u32, r: &BufferRange) -> bool {
+        if r.strided_typed {
+            // The console's strided-typed buffer view (its count is a byte offset): no
+            // translation yet; made as if the flag were clear, said aloud.
+            self.stats.strided_typed += 1;
+            umem::loud::fail("xuma-render: a buffer view with the console's strided-typed flag (not translated)", || format!("slot {slot} format {format} range {r:?}"));
+        }
         let Some(access) = Access::of(format, r) else {
             self.stats.format_null += 1;
             self.heap.null_view(slot);
@@ -88,10 +178,23 @@ impl EntryWriter<'_> {
         let off = r.first.saturating_mul(element);
         let len = r.count.saturating_mul(element).min(size.saturating_sub(off));
         let at = base + off;
-        if at % self.align != 0 {
-            self.stats.unaligned_null += 1;
-            self.heap.null_view(slot);
-            return true;
+        match placement(at, self.align, &access, vkshader::emit::direct_desc()) {
+            Placement::Descriptor => {}
+            Placement::ByAddress => {
+                // No descriptor can start there; the shaders read and write the view from its
+                // very byte through the tables (its address, stride word and size).
+                self.heap.null_view(slot);
+                self.heap.set_table(slot, access.stride_word(format), at);
+                self.entry_size(slot, len);
+                self.stats.by_address += 1;
+                return true;
+            }
+            Placement::Null => {
+                self.stats.unaligned_null += 1;
+                umem::loud::fail("xuma-render: a typed or constant buffer view not on the device's alignment (null)", || format!("slot {slot} at {at:#x} format {format}"));
+                self.heap.null_view(slot);
+                return true;
+            }
         }
         let texel = match access {
             Access::Typed(f) => Some(Texel { format: f.vk, bytes: f.bytes }),
@@ -110,6 +213,7 @@ impl EntryWriter<'_> {
         }
         if address % self.align != 0 {
             self.stats.unaligned_null += 1;
+            umem::loud::fail("xuma-render: a constant buffer view not on the device's alignment (null)", || format!("slot {slot} at {address:#x}"));
             self.heap.null_view(slot);
             return true;
         }
@@ -129,9 +233,18 @@ impl EntryWriter<'_> {
     /// A texture view of image `resource`: made once per distinct view (images.rs); an image not
     /// made yet is "not now", made at the view's next use.
     fn texture(&mut self, slot: u32, srv: bool, resource: u64, d: Option<&[u32; 10]>) -> bool {
-        let Some(view) = self.images.view(self.gpu, resource, srv, d) else {
-            self.stats.textures_pending += 1;
-            return false;
+        let view = match self.images.view(self.gpu, resource, srv, d) {
+            Some(crate::images::TexView::View(v)) => v,
+            // A clamp past the view's levels: the null view (written, not pending).
+            Some(crate::images::TexView::Null) => {
+                self.heap.null_view(slot);
+                self.stats.textures += 1;
+                return true;
+            }
+            None => {
+                self.stats.textures_pending += 1;
+                return false;
+            }
         };
         self.heap.image_view(self.gpu, slot, srv, view, ash::vk::ImageLayout::GENERAL);
         // The image looks at this slot when it ends (no descriptor outlives its image).
@@ -152,41 +265,32 @@ impl EntryWriter<'_> {
 
 impl DescriptorWriter for EntryWriter<'_> {
     fn write(&mut self, slot: u32, view: ViewRef<'_>) -> bool {
-        match view {
-            ViewRef::Constant { address, size } | ViewRef::Entry(&View::Constant { address, size }) => self.constant(slot, address, size),
-            ViewRef::Entry(View::Shader { resource, desc: Some(d) }) if d[1] == DIM_BUFFER => self.resource_buffer(slot, BufferClass::Srv, *resource, d),
-            ViewRef::Entry(View::Unordered { resource, desc: Some(d), .. }) if d[1] == DIM_BUFFER => self.resource_buffer(slot, BufferClass::Uav, *resource, d),
-            ViewRef::Entry(View::Shader { desc: Some(d), .. }) if d[1] == DIM_STRUCTURE => {
-                // A structure is walked by address: no descriptor, its address in the tables.
+        match plan(&view) {
+            Plan::NullResource => {
                 self.heap.null_view(slot);
-                self.heap.set_table(slot, 0, desc::structure(d));
+                self.stats.null_resource += 1;
+                true
+            }
+            Plan::Constant { address, size } => self.constant(slot, address, size),
+            Plan::ResourceBuffer { class, resource, desc } => self.resource_buffer(slot, class, resource, desc),
+            Plan::PlacedBuffer { class, address, size, desc: d } => {
+                let r = desc::buffer(class != BufferClass::Uav, d);
+                self.buffer(slot, class, address, size, d[0], &r)
+            }
+            Plan::Structure(address) => {
+                self.heap.null_view(slot);
+                self.heap.set_table(slot, 0, address);
                 self.stats.structures += 1;
                 true
             }
-            ViewRef::Placed { unordered, resource, rest, address } if resource[0] == DIM_BUFFER => {
-                let d: &[u32; 10] = rest[..10].try_into().expect("a placed description has 14 words");
-                if d[1] == DIM_STRUCTURE {
-                    self.heap.null_view(slot);
-                    self.heap.set_table(slot, 0, address);
-                    self.stats.structures += 1;
-                    return true;
-                }
-                let size = u64::from(resource[4]) | u64::from(resource[5]) << 32;
-                let class = if unordered { BufferClass::Uav } else { BufferClass::Srv };
-                let r = desc::buffer(!unordered, d);
-                self.buffer(slot, class, address, size, d[0], &r)
-            }
-            ViewRef::Entry(View::Shader { resource, desc }) => self.texture(slot, true, *resource, desc.as_ref()),
-            ViewRef::Entry(View::Unordered { resource, desc, .. }) => self.texture(slot, false, *resource, desc.as_ref()),
-            // Samplers live in the sampler heap (the renderer keeps it in step with the title's);
-            // an entry's own slot reads null.
-            ViewRef::Entry(View::Sampler(_) | View::ConsoleSampler(_)) => {
+            Plan::Texture { srv, resource, desc } => self.texture(slot, srv, resource, desc),
+            Plan::Sampler => {
                 self.heap.null_view(slot);
-                self.stats.samplers_pending += 1;
+                self.stats.sampler_entries += 1;
                 true
             }
-            // Textures: the image step.
-            _ => {
+            Plan::PlacedTexture => {
+                umem::loud::invariant("xuma-render: a placed texture view reached the entry writer", || format!("slot {slot}"));
                 self.stats.textures_pending += 1;
                 false
             }
@@ -195,5 +299,92 @@ impl DescriptorWriter for EntryWriter<'_> {
 
     fn null(&mut self, slot: u32) {
         self.heap.null_view(slot);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn srv(format: u32, dim: u32) -> [u32; 10] {
+        let mut d = [0u32; 10];
+        (d[0], d[1], d[2]) = (format, dim, 0x1688);
+        d
+    }
+
+    /// The probe's "entry NOT MADE srv fmt 42 dim 1 0x0 NO IMAGE": a buffer view of R32_UINT
+    /// over no resource. It is the null descriptor, made at its event, never waiting for a
+    /// resource (it was counted as a missing resource and retried for the run).
+    #[test]
+    fn a_view_of_no_resource_is_the_null_descriptor() {
+        let d = srv(42, DIM_BUFFER);
+        assert_eq!(plan(&ViewRef::Entry(&View::Shader { resource: 0, desc: Some(d) })), Plan::NullResource);
+        // Of every dimension and both kinds; with or without a description.
+        for dim in [DIM_BUFFER, 2, 3, 4, 5, 6, 7, 8, 9, 10] {
+            assert_eq!(plan(&ViewRef::Entry(&View::Shader { resource: 0, desc: Some(srv(28, dim)) })), Plan::NullResource, "srv dim {dim}");
+            assert_eq!(plan(&ViewRef::Entry(&View::Unordered { resource: 0, counter: 0, desc: Some(srv(28, dim)) })), Plan::NullResource, "uav dim {dim}");
+        }
+        assert_eq!(plan(&ViewRef::Entry(&View::Shader { resource: 0, desc: None })), Plan::NullResource);
+        // A structure's view has no resource object either: it is a structure, by its address.
+        let mut s = srv(0, DIM_STRUCTURE);
+        (s[4], s[5]) = (0x1000, 0x2);
+        assert_eq!(plan(&ViewRef::Entry(&View::Shader { resource: 0, desc: Some(s) })), Plan::Structure(0x2_0000_1000));
+    }
+
+    /// Every other view kind goes where the heap's contract puts it.
+    #[test]
+    fn every_view_kind_has_its_plan() {
+        let d = srv(42, DIM_BUFFER);
+        assert_eq!(plan(&ViewRef::Entry(&View::Shader { resource: 7, desc: Some(d) })), Plan::ResourceBuffer { class: BufferClass::Srv, resource: 7, desc: &d });
+        assert_eq!(plan(&ViewRef::Entry(&View::Unordered { resource: 7, counter: 9, desc: Some(d) })), Plan::ResourceBuffer { class: BufferClass::Uav, resource: 7, desc: &d });
+        let t = srv(28, 4);
+        assert_eq!(plan(&ViewRef::Entry(&View::Shader { resource: 7, desc: Some(t) })), Plan::Texture { srv: true, resource: 7, desc: Some(&t) });
+        assert_eq!(plan(&ViewRef::Entry(&View::Unordered { resource: 7, counter: 0, desc: None })), Plan::Texture { srv: false, resource: 7, desc: None });
+        assert_eq!(plan(&ViewRef::Entry(&View::Constant { address: 0x100, size: 256 })), Plan::Constant { address: 0x100, size: 256 });
+        assert_eq!(plan(&ViewRef::Constant { address: 0, size: 0 }), Plan::Constant { address: 0, size: 0 });
+        assert_eq!(plan(&ViewRef::Entry(&View::Sampler([0; 13]))), Plan::Sampler);
+        assert_eq!(plan(&ViewRef::Entry(&View::ConsoleSampler([0; 27]))), Plan::Sampler);
+        // Placed: a buffer by its address and the resource's bytes, a structure by its address,
+        // a texture never here.
+        let mut resource = [0u32; 14];
+        (resource[0], resource[4]) = (DIM_BUFFER, 4096);
+        let mut rest = [0u32; 14];
+        rest[..10].copy_from_slice(&d);
+        let placed = |resource: &[u32; 14], rest: &[u32; 14]| plan(&ViewRef::Placed { unordered: true, resource, rest, address: 0x10_0000 }).to_owned_kind();
+        assert_eq!(placed(&resource, &rest), "placed buffer uav 0x100000 4096");
+        rest[1] = DIM_STRUCTURE;
+        assert_eq!(placed(&resource, &rest), "structure 0x100000");
+        resource[0] = 3;
+        assert_eq!(placed(&resource, &rest), "placed texture");
+    }
+
+    /// A raw or structured view that does not start on the alignment (16-bit data at an address
+    /// ending in 2) keeps its address, stride and size for the shaders' by-address reads; it read
+    /// zero (its tables nulled) before. A typed one reads null, loudly.
+    #[test]
+    fn an_unaligned_raw_or_structured_view_is_read_by_address() {
+        let typed = Access::of(42, &BufferRange { first: 0, count: 1, stride: 0, raw: false, strided_typed: false }).unwrap();
+        for (at, access, direct, want) in [
+            (0x1000, Access::Raw, true, Placement::Descriptor),
+            (0x1002, Access::Raw, true, Placement::ByAddress),
+            (0x1002, Access::Structured(6), true, Placement::ByAddress),
+            (0x1002, typed, true, Placement::Null),
+            (0x1002, Access::Raw, false, Placement::Null),
+            (0x1004, typed, true, Placement::Descriptor),
+        ] {
+            assert_eq!(placement(at, 4, &access, direct), want, "{at:#x} {access:?} direct {direct}");
+        }
+    }
+
+    impl Plan<'_> {
+        /// The plan without borrows (placed descriptions are built in place in the test).
+        fn to_owned_kind(self) -> String {
+            match self {
+                Plan::PlacedBuffer { class, address, size, .. } => format!("placed buffer {} {address:#x} {size}", if class == BufferClass::Uav { "uav" } else { "srv" }),
+                Plan::Structure(a) => format!("structure {a:#x}"),
+                Plan::PlacedTexture => "placed texture".into(),
+                other => format!("{other:?}"),
+            }
+        }
     }
 }

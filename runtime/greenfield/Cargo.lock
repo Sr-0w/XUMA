@@ -202,6 +202,7 @@ dependencies = [
  "blake3",
  "lz4_flex",
  "vicrec",
+ "windows-sys",
  "xuma-formats",
 ]
 
@@ -748,6 +749,7 @@ dependencies = [
  "vicrec",
  "windows-sys",
  "xuma-debug",
+ "xuma-liveproto",
  "xuma-translate",
  "xuma-vkshader",
 ]

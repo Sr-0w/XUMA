@@ -110,6 +110,7 @@ pub enum Entry {
     HwRtBuild = 50,
     /// Pass E: `CopyRaytracingAccelerationStructure`: dest (u64), source (u64), mode (u32).
     HwRtCopy = 51,
+    DriverHint = 52,
     // Queues.
     Execute = 100,
     Signal = 101,
@@ -174,7 +175,7 @@ impl Entry {
     /// The entry with the number `n`, for readers of the file.
     pub fn from_u16(n: u16) -> Option<Entry> {
         use Entry::*;
-        const ALL: [Entry; 92] = [
+        const ALL: [Entry; 93] = [
             ListClose, ListReset, Draw, DrawIndexed, Dispatch, CopyBufferRegion, CopyTextureRegion,
             CopyResource, Resolve, Topology, Viewports, Scissors, BlendFactor, StencilRef,
             SetPipeline, Barrier, Heaps, ComputeTable, GraphicsTable, ComputeConstant,
@@ -182,7 +183,7 @@ impl Entry {
             IndexBuffer, VertexBuffers, Targets, ClearDsv, ClearRtv, ExecuteIndirect, CopyMemory,
             DepthBounds, Write32, Write64, WaitValue, WaitValue64, CopyTextureRegionX,
             CopyResourceX, DispatchMesh, QueryMark, ResolveQueries, DispatchX, DispatchMeshX, Sync,
-            ListResetX, BarrierGroups, AllocateUpload, BarrierGroupsFull, HwRtBuild, HwRtCopy, Execute, Signal, Wait, Present,
+            ListResetX, BarrierGroups, AllocateUpload, BarrierGroupsFull, HwRtBuild, HwRtCopy, DriverHint, Execute, Signal, Wait, Present,
             CopyPageMappings, CopyPageMappingsRanges, CreateQueue, CreateQueueX, CreateAllocator,
             CreateList, CreateListX,
             CreateFence, CreateQueryHeap, CreateSignature, CreateRoot, CreateDescriptorHeap,
@@ -871,24 +872,9 @@ pub(crate) fn slot(handle: u64, words: [u32; 3]) {
     SENT_SEQ.with(|c| c.set(c.get() + 1));
     // Slots read outside a list call (made by index: creations, the heaps' resync before a
     // submission) go with the next Execute, the latest words of each.
-    // A thread that gathers its own (`loose_together`) keeps them until its work is done.
     // (Numbered here, so "the latest" is the last read whichever way it got into the list.)
     let entry = (handle, LOOSE_READS.fetch_add(1, Relaxed), words);
-    let gathered = GATHERED.with(|g| match g.borrow_mut().as_mut() {
-        Some(v) => {
-            if let Some(last) = v.last_mut().filter(|l| l.0 == handle) {
-                last.1 = entry.1;
-                last.2 = entry.2;
-            } else {
-                v.push(entry);
-            }
-            true
-        }
-        None => false,
-    });
-    if !gathered {
-        LOOSE.lock().unwrap_or_else(|e| e.into_inner()).push(entry);
-    }
+    LOOSE.lock().unwrap_or_else(|e| e.into_inner()).push(entry);
 }
 
 /// Live: the render target or depth record at `handle` (40 bytes, `descriptor::RtvRecord`) as
@@ -943,40 +929,6 @@ pub(crate) fn extend_loose(chunks: &[Vec<Loose>]) {
             g.extend_from_slice(chunk);
         }
     }
-}
-
-thread_local! {
-    /// This thread's loose slots while it gathers them ([`loose_together`]).
-    static GATHERED: std::cell::RefCell<Option<Vec<Loose>>> = const { std::cell::RefCell::new(None) };
-}
-
-/// Runs `f` with the loose slots this thread reads kept in a buffer of its own and appended to
-/// [`LOOSE`] together when `f` is done (also when it panics): one lock for a job's slots, not one
-/// each. Which read of a slot is the latest does not depend on when a buffer lands (each read has
-/// its number). Nested, the outer call's buffer is used.
-pub(crate) fn loose_together<R>(f: impl FnOnce() -> R) -> R {
-    struct Done(bool);
-    impl Drop for Done {
-        fn drop(&mut self) {
-            if !self.0 {
-                return;
-            }
-            if let Some(mine) = GATHERED.with(|g| g.borrow_mut().take())
-                && !mine.is_empty()
-            {
-                LOOSE.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&mine);
-            }
-        }
-    }
-    let began = GATHERED.with(|g| {
-        let mut g = g.borrow_mut();
-        g.is_none() && {
-            *g = Some(Vec::new());
-            true
-        }
-    });
-    let _done = Done(began);
-    f()
 }
 
 /// The loose slots in the order they are sent: by handle, the latest words of each.

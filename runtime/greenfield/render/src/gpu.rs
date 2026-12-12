@@ -106,6 +106,18 @@ impl Gpu {
     /// [`Gpu::buffer`] with usages only `VkBufferUsageFlags2` has (`extra`, through
     /// `VkBufferUsageFlags2CreateInfo`), in a memory type of `type_bits` as well as the buffer's.
     pub fn buffer_with(&self, account: umem::budget::Account, size: u64, usage: vk::BufferUsageFlags, extra: vk::BufferUsageFlags2KHR, place: Place, type_bits: u32) -> Result<Buffer, String> {
+        self.make_buffer(account, size, usage, extra, place, type_bits, false).map(|b| b.expect("made past the limit when needed"))
+    }
+
+    /// [`Gpu::buffer`] only within the budget's limit: `Ok(None)` when its memory would pass it
+    /// (nothing booked, nothing made, never an overrun). The caller then makes room (the
+    /// renderer's reclaimer) or places it elsewhere.
+    pub fn buffer_within(&self, account: umem::budget::Account, size: u64, usage: vk::BufferUsageFlags, place: Place) -> Result<Option<Buffer>, String> {
+        self.make_buffer(account, size, usage, vk::BufferUsageFlags2KHR::empty(), place, u32::MAX, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_buffer(&self, account: umem::budget::Account, size: u64, usage: vk::BufferUsageFlags, extra: vk::BufferUsageFlags2KHR, place: Place, type_bits: u32, within: bool) -> Result<Option<Buffer>, String> {
         let e = |x: vk::Result| format!("vulkan: {x}");
         let usage = usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
         // SAFETY: object creation on a live device; every handle made here is destroyed on failure.
@@ -139,8 +151,13 @@ impl Gpu {
             };
             let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
             let ai = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty).push_next(&mut flags);
-            let mem = match umem::budget::allocate_memory(&self.dev, &ai, account) {
-                Ok(m) => m,
+            let got = if within { umem::budget::allocate_memory_within(&self.dev, &ai, account) } else { umem::budget::allocate_memory(&self.dev, &ai, account).map(Some) };
+            let mem = match got {
+                Ok(Some(m)) => m,
+                Ok(None) => {
+                    self.dev.destroy_buffer(buf, None);
+                    return Ok(None);
+                }
                 Err(x) => {
                     self.dev.destroy_buffer(buf, None);
                     return Err(format!("allocate {} B: {x}", req.size));
@@ -164,7 +181,7 @@ impl Gpu {
                 std::ptr::null_mut()
             };
             let addr = self.dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf));
-            Ok(Buffer { buf, mem, ptr, size, addr, ty })
+            Ok(Some(Buffer { buf, mem, ptr, size, addr, ty }))
         }
     }
 

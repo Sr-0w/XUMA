@@ -151,7 +151,7 @@ fn main() {
         let mut draws = vec![("the check's own state".to_owned(), own, layout, false)];
         if let (Some((source, vs)), Some(v)) = (title, vertex.as_ref()) {
             let source = rusqlite::Connection::open_with_flags(source, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).expect("source");
-            let lim = xuma_render::sampler::SamplerLimits { max_aniso: g.limits.max_sampler_anisotropy, max_bias: g.limits.max_sampler_lod_bias, custom_border: true };
+            let lim = xuma_render::sampler::SamplerLimits::of(&g);
             let mut pipes = xuma_render::pipelines::Pipelines::new(d, heap.sets, lim).expect("pipelines");
             let mut q = source.prepare("SELECT line FROM pipelines WHERE line LIKE ?1 AND line LIKE ?2").expect("pipelines");
             let lines: Vec<String> = q.query_map([format!("%{vs}%"), format!("%{hash}%")], |r| r.get(0)).expect("pipelines").filter_map(Result::ok).collect();

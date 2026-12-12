@@ -267,7 +267,6 @@ const TIMESTAMP_FREQUENCY: u64 = 100_000_000;
 /// What a list's bottom-of-pipe write stores when the list has run.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Written {
-    Value(u64),
     /// The GPU clock: [`TIMESTAMP_FREQUENCY`] ticks per second since the
     /// process started (our GPU work is done on the CPU's timeline).
     GpuTimestamp,
@@ -279,7 +278,6 @@ impl Written {
     /// Stores the low `bytes` (4 or 8) of the value at `at`.
     pub(crate) fn write(self, at: *mut u8, bytes: usize) {
         let value = match self {
-            Written::Value(v) => v,
             Written::GpuTimestamp => {
                 static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
                 let elapsed = START.get_or_init(std::time::Instant::now).elapsed();
@@ -287,27 +285,33 @@ impl Written {
             }
             Written::SystemTimestamp => system_timestamp(),
         };
-        #[cfg(all(windows, feature = "diagnostics"))]
-        crate::timeline::told("written when its list had run", at as usize, value);
-        // The GPU's write on the console: it may land in a GPU-only view, which has no CPU mapping here,
-        // so it goes through the runtime's writer (xuma-hle xmem `write_title`).
-        let le = value.to_le_bytes();
-        match crate::resource::title_writer() {
-            Some(write) => {
-                if !write(at as usize, &le[..bytes]) {
-                    static FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                    let n = FAILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                    if n <= 16 || n.is_power_of_two() {
-                        tracing::error!(n, at = format_args!("{:#x}", at as usize), bytes, "rule32: a GPU write emulated by the CPU could not be written");
-                    }
+        store(value, at, bytes);
+    }
+}
+
+/// Stores the low `bytes` (4 or 8) of `value` at `at`, as the GPU's write on the console: the
+/// fences over it are told.
+pub(crate) fn store(value: u64, at: *mut u8, bytes: usize) {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::timeline::told("written when its list had run", at as usize, value);
+    // The GPU's write on the console: it may land in a GPU-only view, which has no CPU mapping here,
+    // so it goes through the runtime's writer (xuma-hle xmem `write_title`).
+    let le = value.to_le_bytes();
+    match crate::resource::title_writer() {
+        Some(write) => {
+            if !write(at as usize, &le[..bytes]) {
+                static FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let n = FAILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if n <= 16 || n.is_power_of_two() {
+                    tracing::error!(n, at = format_args!("{:#x}", at as usize), bytes, "rule32: a GPU write emulated by the CPU could not be written");
                 }
             }
-            // SAFETY: the title names writable GPU memory (unified with ours); no runtime writer: no GPU-only views.
-            None => unsafe { std::ptr::copy_nonoverlapping(le.as_ptr(), at, bytes) },
         }
-        // A fence's value: the events waiting for it are set (fork 85c425a97).
-        crate::fence::written(at as usize, bytes);
+        // SAFETY: the title names writable GPU memory (unified with ours); no runtime writer: no GPU-only views.
+        None => unsafe { std::ptr::copy_nonoverlapping(le.as_ptr(), at, bytes) },
     }
+    // A fence's value: the events waiting for it are set (fork 85c425a97).
+    crate::fence::written(at as usize, bytes);
 }
 
 
@@ -829,7 +833,7 @@ mod tests {
     #[test]
     fn timestamps_and_values_are_written() {
         let mut at = [0u64; 2];
-        Written::Value(0x1_0000_0002).write(at.as_mut_ptr().cast(), 4);
+        store(0x1_0000_0002, at.as_mut_ptr().cast(), 4);
         assert_eq!(at[0], 2);
         Written::GpuTimestamp.write(at[1..].as_mut_ptr().cast(), 8);
         let first = at[1];

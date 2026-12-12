@@ -46,7 +46,7 @@ pub fn run(mem: Arc<umem::Memory>, store: &Path, db: &Path, contract: &str) -> R
     // The same target formats as the run's pipelines (images.rs).
     crate::images::alpha8_native(&g);
     let heap = Heap::new(&g)?;
-    let lim = SamplerLimits { max_aniso: g.limits.max_sampler_anisotropy, max_bias: g.limits.max_sampler_lod_bias, custom_border: true };
+    let lim = SamplerLimits::of(&g);
     for l in crate::pipelines::claim_cache(&g, contract)? {
         println!("xuma-warm: {l}");
     }
@@ -133,6 +133,7 @@ pub fn run(mem: Arc<umem::Memory>, store: &Path, db: &Path, contract: &str) -> R
                 threads: [1, 1, 1],
                 wave: None,
                 inputs: Vec::new(),
+                stores: crate::stores::StoreSet::none(),
             });
         }
         let refs: Vec<&Translation> = stages.iter().collect();

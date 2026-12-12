@@ -10,3 +10,6 @@ vicrec = { path = "../vicrec" }
 xuma-formats = { path = "../../crates/xuma-formats" }
 blake3 = "1"
 lz4_flex = "0.14"
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_System_LibraryLoader", "Win32_Foundation"] }

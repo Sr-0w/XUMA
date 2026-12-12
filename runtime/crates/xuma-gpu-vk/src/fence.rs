@@ -272,12 +272,12 @@ mod tests {
         // SAFETY (below): valid events.
         let set = |e| unsafe { WaitForSingleObject(e, 0) } == WAIT_OBJECT_0;
 
-        crate::queue::Written::Value(5).write(at, 8);
+        crate::queue::store(5, at, 8);
         assert_eq!(completed(f), 5);
         assert!(set(events[0]), "the event for 5 is set");
         assert!(!set(events[1]), "the event for 9 is not");
         // Four bytes, the low half of the value.
-        crate::queue::Written::Value(9).write(at, 4);
+        crate::queue::store(9, at, 4);
         assert_eq!(completed(f), 9);
         assert!(set(events[1]), "the event for 9 is set");
 

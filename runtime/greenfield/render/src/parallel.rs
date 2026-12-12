@@ -69,6 +69,10 @@ pub struct Built {
     pub indirect_error: Option<String>,
     /// Title memory the list's copies write.
     pub gpu_writes: Vec<(u64, u64)>,
+    /// The title's own stores into title memory (stores.rs).
+    pub title_stores: Vec<(u64, u64)>,
+    pub store_records: Vec<[u32; 3]>,
+    pub store_counts: crate::stores::StoreCounts,
     /// The list's image writes (alias census).
     pub writes: crate::coherence::Writes,
     /// The probe frame's squares (probe.rs).
@@ -97,6 +101,8 @@ pub struct ListJob {
     pub done: u64,
     /// A probe frame's request (probe.rs), for every list of the round.
     pub probe: Option<Arc<crate::probe::ProbeCfg>>,
+    /// Per list: it starts behind everything submitted before it (`sched::Run::ordered`).
+    ordered: Vec<bool>,
 }
 
 // SAFETY: the pointers are the front's tables and the intake's recordings, alive and unchanged for
@@ -125,12 +131,19 @@ impl ListJob {
             value,
             done,
             probe: None,
+            ordered: Vec::new(),
         }
     }
 
     /// The round's probe frame request (probe.rs).
     pub fn with_probe(mut self, probe: Option<Arc<crate::probe::ProbeCfg>>) -> ListJob {
         self.probe = probe;
+        self
+    }
+
+    /// Which lists start behind everything submitted before them.
+    pub fn with_ordered(mut self, ordered: Vec<bool>) -> ListJob {
+        self.ordered = ordered;
         self
     }
 
@@ -175,6 +188,14 @@ impl Job for ListJob {
         } else {
             w.builder.begin(tape, initial, i as u32);
         }
+        // The first run of a queue after a fence Wait starts behind everything submitted before
+        // it: the console queue executes nothing until the fence is reached (one Vulkan queue:
+        // submission order alone orders nothing). An ExecuteCommandLists boundary orders
+        // nothing on the console (no boundary flush is issued), so nothing is added there; a part
+        // resumed after a value wait is ordered at the wait (`front`, `WaitValue`).
+        if self.ordered.get(i).copied().unwrap_or(false) {
+            w.builder.boundary();
+        }
         let first = range.start.min(list.calls.len());
         for (k, c) in list.calls[first..range.end.min(list.calls.len())].iter().enumerate() {
             match decode::decode_call(c.entry, id, list.args(c)) {
@@ -189,6 +210,9 @@ impl Job for ListJob {
         let stamps = std::mem::take(&mut w.builder.stamps);
         let indirect_error = w.builder.indirect_error.take();
         let gpu_writes = std::mem::take(&mut w.builder.gpu_writes);
+        let title_stores = std::mem::take(&mut w.builder.title_stores);
+        let store_records = std::mem::take(&mut w.builder.store_records);
+        let store_counts = w.builder.store_counts;
         let writes = std::mem::take(&mut w.builder.writes);
         let probe_sites = std::mem::take(&mut w.builder.probe_sites);
         let tape = w.builder.finish();
@@ -216,6 +240,6 @@ impl Job for ListJob {
                 Err(_) => vk::CommandBuffer::null(),
             }
         };
-        Built { tape, cb, stats, undecoded, stamps, indirect_error, gpu_writes, writes, probe_sites }
+        Built { tape, cb, stats, undecoded, stamps, indirect_error, gpu_writes, title_stores, store_records, store_counts, writes, probe_sites }
     }
 }

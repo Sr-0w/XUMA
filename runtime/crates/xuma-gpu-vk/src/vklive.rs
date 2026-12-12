@@ -220,7 +220,7 @@ static STARTED: OnceLock<()> = OnceLock::new();
 fn start() {
     STARTED.get_or_init(|| {
         let mut call = Call::default();
-        call.a[0] = crate::watch::live_arm_now as usize as u64;
+        call.a[0] = crate::watch::live_arm_now as *const () as usize as u64;
         // SAFETY: as in `send`.
         unsafe { crate::bridge::call(OP_LIVE_ARM, &mut call) };
     });
@@ -515,6 +515,18 @@ fn refused(i: usize, why: &'static str, at: usize, len: usize) {
 const SYNC_STORE: u64 = 0;
 const SYNC_WRITE: u64 = 1;
 const SYNC_PUBLISHED: u64 = 2;
+const SYNC_READ: u64 = 3;
+
+/// What a synchronisation is for (liveproto cpusync `what`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SyncKind {
+    /// A store of the title's through a guard.
+    Store,
+    /// A writer of ours that reports its own bytes.
+    Write,
+    /// A read of the title's through a read guard (readguard.rs).
+    Read,
+}
 
 /// The payload of a `SYNC` event (vkback cpusync.rs `parse`): token, what, then one (page
 /// number, offset << 32 | length) pair per page.
@@ -540,7 +552,7 @@ fn sync_payload(token: u64, what: u64, pages: &[umem::pagesync::Owed]) -> Vec<u8
 /// renderer waits on or is already inside a synchronisation); the write goes on, and its report
 /// says what the renderer can do with it (a copy still ahead then is the rule-32 error of a
 /// write that cannot be ordered).
-pub(crate) fn sync_access(pages: &[umem::pagesync::Owed], write: bool) -> Option<u64> {
+pub(crate) fn sync_access(pages: &[umem::pagesync::Owed], kind: SyncKind) -> Option<u64> {
     thread_local! {
         static INSIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
@@ -558,7 +570,7 @@ pub(crate) fn sync_access(pages: &[umem::pagesync::Owed], write: bool) -> Option
     static TOKEN: AtomicU64 = AtomicU64::new(0);
     let token = TOKEN.fetch_add(1, Relaxed) + 1;
     let began = std::time::Instant::now();
-    let payload = sync_payload(token, if write { SYNC_WRITE } else { SYNC_STORE }, pages);
+    let payload = sync_payload(token, match kind { SyncKind::Store => SYNC_STORE, SyncKind::Write => SYNC_WRITE, SyncKind::Read => SYNC_READ }, pages);
     // In the stream's order, and with vkback before this thread waits.
     let position = crate::record::stream_position();
     crate::record::sync_event(&payload);

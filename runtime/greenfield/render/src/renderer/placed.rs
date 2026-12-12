@@ -65,6 +65,8 @@ pub(super) struct Placed {
     taken: std::collections::HashMap<u32, (u32, u32)>,
     /// Placed table entry -> the heap index of its descriptor (to move an entry, placed_table.rs).
     entry_slots: std::collections::HashMap<u32, u32>,
+    /// Records out of the table whose rows stay for work in flight (placed_table.rs `Leaving`).
+    leaving: super::placed_table::Leaving,
     next: u64,
     pub(super) stats: PlacedStats,
     /// The first failure of each kind (for the report).
@@ -88,6 +90,8 @@ pub(super) struct PlacedStats {
     pub textures_ended: u64,
     /// Ends under pressure (idle textures), and the pressure checks that found none to end.
     pub evicted: u64,
+    /// Placed textures ended because the same texture was made held from a lower level.
+    pub superseded_by_levels: u64,
     /// Ends on a write: contested (another placed texture over its bytes) or unnamed.
     pub ended_contested: u64,
     pub ended_unnamed: u64,
@@ -279,7 +283,12 @@ impl Renderer {
                         let mover = self.placed.taken[&from];
                         let mover_slot = self.placed.entry_slots.get(&from).copied().unwrap_or(0);
                         self.heap.set_placed(to, mover.0, mover.1, mover_slot);
-                        self.placed.entries.insert(mover, to);
+                        // A leaving record keeps leaving from its new entry.
+                        if self.placed.entries.get(&mover) == Some(&from) {
+                            self.placed.entries.insert(mover, to);
+                        } else {
+                            self.placed.leaving.moved(mover, from, to);
+                        }
                         self.placed.taken.remove(&from);
                         self.placed.taken.insert(to, mover);
                         self.placed.entry_slots.insert(to, mover_slot);
@@ -302,13 +311,35 @@ impl Renderer {
         true
     }
 
-    /// Takes record `(w0, w1)` out of the placed table (its descriptor is the caller's to release).
+    /// Takes record `(w0, w1)` out of the placed table: named again it is made again, but its
+    /// row stays for the work submitted so far and the submission being built, which may probe
+    /// it (C9.4), and is emptied once the GPU passed them ([`Renderer::placed_completed`]). Its
+    /// descriptor is the caller's to release, through [`Renderer::placed_release_slot`] (the same
+    /// last use).
     pub(super) fn placed_table_take(&mut self, w0: u32, w1: u32) {
         if let Some(e) = self.placed.entries.remove(&(w0, w1)) {
-            self.placed.taken.remove(&e);
-            self.placed.entry_slots.remove(&e);
-            self.heap.set_placed(e, 0, 0, 0);
+            self.placed.leaving.push(self.serial + 1, e, (w0, w1));
         }
+    }
+
+    /// Releases a placed or alias view's arena slot `key` after the rows that name it
+    /// ([`Renderer::placed_table_take`]): once the GPU passed the submission being built.
+    pub(super) fn placed_release_slot(&mut self, key: [u32; 3]) {
+        self.views.release_placed(key, self.serial + 1);
+    }
+
+    /// The timeline reached `done`: rows of records that left the table and that no work in
+    /// flight may probe any more are emptied (unless another record took the entry since).
+    pub(super) fn placed_completed(&mut self, done: u64) {
+        let (taken, slots, heap) = (&mut self.placed.taken, &mut self.placed.entry_slots, &self.heap);
+        let entries = &self.placed.entries;
+        self.placed.leaving.completed(done, |e, r| {
+            if taken.get(&e) == Some(&r) && entries.get(&r) != Some(&e) {
+                taken.remove(&e);
+                slots.remove(&e);
+                heap.set_placed(e, 0, 0, 0);
+            }
+        });
     }
 
     /// Makes the image of placed texture `key` at `address` for a view from level `first`. `None`
@@ -343,6 +374,15 @@ impl Renderer {
         self.placed.by_id.insert(id, (address, end, key, Vec::new(), self.presents, Vec::new()));
         self.placed.starts.entry(address).or_default().push(id);
         self.placed.stats.textures_made += 1;
+        // The same texture held from a higher level (fewer levels streamed when it was made): this
+        // one holds its levels too, so it ends now (its records are made again, over this one, when
+        // next named: `placed_view` looks for a base at or below the view's). Kept until idle
+        // under pressure, every streamed texture had a copy per level step it streamed through.
+        let older: Vec<u64> = (key.2 + 1..=MAX_BASE).filter_map(|b| self.placed.textures.get(&(key.0, key.1, b)).copied()).collect();
+        for o in older {
+            self.end_placed(o);
+            self.placed.stats.superseded_by_levels += 1;
+        }
         if xuma_debug::on(xuma_debug::Cat::Placed) {
             xuma_debug::record(xuma_debug::Cat::Placed, "texture made", id, address, end - address);
         }
@@ -359,7 +399,7 @@ impl Renderer {
         }
         for v in views {
             if let Some(k) = self.placed.views.remove(&v) {
-                self.views.release_placed(k, self.serial);
+                self.placed_release_slot(k);
             }
         }
         self.placed.textures.remove(&key);
@@ -377,6 +417,8 @@ impl Renderer {
     }
 }
 
+/// The highest base level a placed texture is held from (a 2^15 side).
+const MAX_BASE: u32 = 15;
 /// Presents without a record named after which a written placed texture ends.
 const IDLE_WRITTEN: u64 = 60;
 /// umem's VRAM room under which idle placed textures end, and the room they end up to.
@@ -412,6 +454,27 @@ const IDLE_PRESENTS: u64 = 600;
 /// The inline arena's use above which idle placed textures end, and the use they end down to.
 const HIGH_WATER: usize = (vkshader::emit::INLINE_VIEWS as usize) * 3 / 4;
 const LOW_WATER: usize = (vkshader::emit::INLINE_VIEWS as usize) * 3 / 5;
+
+impl Renderer {
+    /// The reclaimer (renderer/room.rs): placed textures no record named for [`IDLE_WRITTEN`]
+    /// Presents end, the idle longest first, until about `bytes` are let go. Returns the bytes let go
+    /// (their memory comes back once the GPU passed the work submitted so far).
+    pub(super) fn placed_evict_idle(&mut self, bytes: u64) -> u64 {
+        let now = self.presents;
+        let mut idle: Vec<(u64, u64, u64)> = self.placed.by_id.iter().filter(|(_, t)| now.saturating_sub(t.4) >= IDLE_WRITTEN).map(|(&id, t)| (t.4, id, t.1 - t.0)).collect();
+        idle.sort_unstable();
+        let mut freed = 0;
+        for (_, id, n) in idle {
+            if freed >= bytes {
+                break;
+            }
+            self.end_placed(id);
+            self.placed.stats.evicted_for_room += 1;
+            freed += n;
+        }
+        freed
+    }
+}
 
 impl Renderer {
     /// At each Present: under pressure (the inline arena three quarters full), the placed textures

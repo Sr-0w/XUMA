@@ -3,7 +3,7 @@
 //! (extension number 573). Do not edit: run the generator again. The layout
 //! assertions at the end compare rustc's `repr(C)` layouts with the C layouts the generator
 //! computed from the registry; the build fails on any difference.
-#![allow(non_camel_case_types, non_snake_case, dead_code, clippy::all)]
+#![allow(non_camel_case_types, non_snake_case, dead_code, unused_variables, clippy::all)]
 use ash::vk;
 
 pub const NAME: &core::ffi::CStr = c"VK_EXT_device_generated_commands";
