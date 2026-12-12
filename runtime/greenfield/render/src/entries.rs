@@ -77,11 +77,27 @@ pub struct EntryWriter<'a> {
 }
 
 impl EntryWriter<'_> {
+    /// Slot `slot` reads null; the image view it stopped showing is told to the images.
+    #[inline]
+    fn null(&mut self, slot: u32) {
+        let left = self.heap.null_view(slot);
+        self.left(left);
+    }
+
+    /// A heap write left image view `left` (its handle): the images keep the reclaimer's set of
+    /// unshown copies from it (images.rs `view_left`).
+    #[inline]
+    fn left(&mut self, left: Option<u64>) {
+        if let Some(v) = left {
+            self.images.view_left(v);
+        }
+    }
+
     /// A buffer view over `[base, base + size)` of the title's memory.
     fn buffer(&mut self, slot: u32, class: BufferClass, base: u64, size: u64, format: u32, r: &BufferRange) -> bool {
         let Some(access) = Access::of(format, r) else {
             self.stats.format_null += 1;
-            self.heap.null_view(slot);
+            self.null(slot);
             return true;
         };
         let element = access.element();
@@ -90,14 +106,15 @@ impl EntryWriter<'_> {
         let at = base + off;
         if at % self.align != 0 {
             self.stats.unaligned_null += 1;
-            self.heap.null_view(slot);
+            self.null(slot);
             return true;
         }
         let texel = match access {
             Access::Typed(f) => Some(Texel { format: f.vk, bytes: f.bytes }),
             _ => None,
         };
-        self.heap.buffer_view(self.gpu, slot, class, at + self.bias, len, texel, access.stride_word(format), at);
+        let left = self.heap.buffer_view(self.gpu, slot, class, at + self.bias, len, texel, access.stride_word(format), at);
+        self.left(left);
         self.entry_size(slot, len);
         self.stats.buffers += 1;
         true
@@ -105,15 +122,16 @@ impl EntryWriter<'_> {
 
     fn constant(&mut self, slot: u32, address: u64, size: u32) -> bool {
         if address == 0 {
-            self.heap.null_view(slot);
+            self.null(slot);
             return true;
         }
         if address % self.align != 0 {
             self.stats.unaligned_null += 1;
-            self.heap.null_view(slot);
+            self.null(slot);
             return true;
         }
-        self.heap.buffer_view(self.gpu, slot, BufferClass::Cbv, address + self.bias, u64::from(size), None, 0, 0);
+        let left = self.heap.buffer_view(self.gpu, slot, BufferClass::Cbv, address + self.bias, u64::from(size), None, 0, 0);
+        self.left(left);
         self.entry_size(slot, u64::from(size));
         self.stats.constants += 1;
         true
@@ -133,7 +151,7 @@ impl EntryWriter<'_> {
             Some(crate::images::TexView::View(v)) => v,
             // A clamp past the view's levels: the null view (written, not pending).
             Some(crate::images::TexView::Null) => {
-                self.heap.null_view(slot);
+                self.null(slot);
                 self.stats.textures += 1;
                 return true;
             }
@@ -142,7 +160,8 @@ impl EntryWriter<'_> {
                 return false;
             }
         };
-        self.heap.image_view(self.gpu, slot, srv, view, ash::vk::ImageLayout::GENERAL);
+        let left = self.heap.image_view(self.gpu, slot, srv, view, ash::vk::ImageLayout::GENERAL);
+        self.left(left);
         // The image looks at this slot when it ends (no descriptor outlives its image).
         self.images.shown(resource, slot);
         self.stats.textures += 1;
@@ -167,7 +186,7 @@ impl DescriptorWriter for EntryWriter<'_> {
             ViewRef::Entry(View::Unordered { resource, desc: Some(d), .. }) if d[1] == DIM_BUFFER => self.resource_buffer(slot, BufferClass::Uav, *resource, d),
             ViewRef::Entry(View::Shader { desc: Some(d), .. }) if d[1] == DIM_STRUCTURE => {
                 // A structure is walked by address: no descriptor, its address in the tables.
-                self.heap.null_view(slot);
+                self.null(slot);
                 self.heap.set_table(slot, 0, desc::structure(d));
                 self.stats.structures += 1;
                 true
@@ -175,7 +194,7 @@ impl DescriptorWriter for EntryWriter<'_> {
             ViewRef::Placed { unordered, resource, rest, address } if resource[0] == DIM_BUFFER => {
                 let d: &[u32; 10] = rest[..10].try_into().expect("a placed description has 14 words");
                 if d[1] == DIM_STRUCTURE {
-                    self.heap.null_view(slot);
+                    self.null(slot);
                     self.heap.set_table(slot, 0, address);
                     self.stats.structures += 1;
                     return true;
@@ -190,7 +209,7 @@ impl DescriptorWriter for EntryWriter<'_> {
             // Samplers live in the sampler heap (the renderer keeps it in step with the title's);
             // an entry's own slot reads null.
             ViewRef::Entry(View::Sampler(_) | View::ConsoleSampler(_)) => {
-                self.heap.null_view(slot);
+                self.null(slot);
                 self.stats.samplers_pending += 1;
                 true
             }
@@ -203,6 +222,6 @@ impl DescriptorWriter for EntryWriter<'_> {
     }
 
     fn null(&mut self, slot: u32) {
-        self.heap.null_view(slot);
+        self.null(slot);
     }
 }

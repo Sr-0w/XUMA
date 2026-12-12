@@ -102,10 +102,6 @@ pub struct Heap {
     limits: Limits,
     /// The image view each slot shows.
     shown: Shown,
-    /// Image views that stopped being shown by a slot since the last `take_left` (the slot was
-    /// written again or made null): what the reclaimer's set of unshown copies is kept from.
-    /// One writer (the front thread): the lock is never contended.
-    left: std::sync::Mutex<Vec<u64>>,
 }
 
 /// The image view each slot shows (its handle; 0: none), one word per slot, written with the
@@ -257,7 +253,6 @@ impl Heap {
                 null: [Blob { len: 0, bytes: [0; DESC_MAX] }; 7],
                 limits,
                 shown: Shown::new(RAW_TWIN),
-                left: Default::default(),
             };
             h.null = std::array::from_fn(|b| h.make(g, b as u32, None));
             // Everything starts null: the mapped memory is not zero-filled, and a zero descriptor
@@ -323,30 +318,33 @@ impl Heap {
         unsafe { self.resources.write(at, bytes) };
     }
 
-    /// Slot `i` shows nothing: null in every binding, its twin and its table words.
-    pub fn null_view(&self, i: u32) {
+    /// Slot `i` shows nothing: null in every binding, its twin and its table words. Returns the
+    /// image view it stopped showing (its handle), for the writer to tell its images
+    /// (`Images::view_left`): no state shared for it, no lock.
+    #[must_use]
+    pub fn null_view(&self, i: u32) -> Option<u64> {
         let was = self.shown.swap(i, 0);
-        if was != 0 {
-            self.left.lock().unwrap_or_else(|e| e.into_inner()).push(was);
-        }
         for b in 0..7u32 {
             self.put(b, i, self.null[b as usize].as_slice());
         }
         self.put(4, i + RAW_TWIN, self.null[4].as_slice());
         self.put(5, i + RAW_TWIN, self.null[5].as_slice());
         self.set_table(i, 0, 0);
+        (was != 0).then_some(was)
     }
 
     /// Slot `i` shows the buffer view `[addr, addr + len)` (device address) of class `class`,
     /// typed when `texel` says how. `stride_word` and `title_address` go to the tables.
     #[allow(clippy::too_many_arguments)]
-    pub fn buffer_view(&self, g: &Gpu, i: u32, class: BufferClass, addr: vk::DeviceAddress, len: u64, texel: Option<Texel>, stride_word: u32, title_address: u64) {
+    /// Returns the image view the slot stopped showing ([`Heap::null_view`]).
+    #[must_use]
+    pub fn buffer_view(&self, g: &Gpu, i: u32, class: BufferClass, addr: vk::DeviceAddress, len: u64, texel: Option<Texel>, stride_word: u32, title_address: u64) -> Option<u64> {
         // One view per slot: what another class left there reads null.
-        self.null_view(i);
+        let left = self.null_view(i);
         let range = len.min(self.limits.storage) & !3;
         if addr == 0 || range == 0 {
             self.set_table(i, stride_word, title_address);
-            return;
+            return left;
         }
         let ssbo = self.make(g, 4, Some(Data::Buffer { addr, range, format: vk::Format::UNDEFINED }));
         match class {
@@ -378,11 +376,15 @@ impl Heap {
         }
         // A constant view has no title address in the tables (its reads go through binding 6).
         self.set_table(i, stride_word, if class == BufferClass::Cbv { 0 } else { title_address });
+        left
     }
 
     /// Slot `i` shows image view `view` (sampled when `srv`, else storage).
-    pub fn image_view(&self, g: &Gpu, i: u32, srv: bool, view: vk::ImageView, layout: vk::ImageLayout) {
-        self.null_view(i);
+    /// Returns the image view the slot stopped showing ([`Heap::null_view`]; the same view
+    /// written again is not one).
+    #[must_use]
+    pub fn image_view(&self, g: &Gpu, i: u32, srv: bool, view: vk::ImageView, layout: vk::ImageLayout) -> Option<u64> {
+        let left = self.null_view(i);
         let b = if srv { 0 } else { 1 };
         let blob = self.make(g, b, Some(Data::Image { view, layout }));
         self.put(b, i, blob.as_slice());
@@ -390,16 +392,11 @@ impl Heap {
         if i < COUNTS[b as usize] {
             self.shown.set(i, view.as_raw());
         }
+        left.filter(|&v| v != view.as_raw())
     }
 
     /// The image view slot `i` shows (`None`: a buffer view, a structure or nothing).
     #[inline]
-    /// The image views that stopped being shown by a slot since the last call (some may be
-    /// shown by another slot still).
-    pub fn take_left(&self) -> Vec<u64> {
-        std::mem::take(&mut *self.left.lock().unwrap_or_else(|e| e.into_inner()))
-    }
-
     pub fn shows(&self, i: u32) -> Option<vk::ImageView> {
         use ash::vk::Handle;
         Some(self.shown.get(i)).filter(|&v| v != 0).map(vk::ImageView::from_raw)
@@ -410,7 +407,8 @@ impl Heap {
     pub fn null_if_shows(&self, i: u32, views: &[vk::ImageView]) -> bool {
         let shown = self.shows(i).is_some_and(|v| views.contains(&v));
         if shown {
-            self.null_view(i);
+            // (The image is ending: what its views left matters to no one.)
+            let _ = self.null_view(i);
         }
         shown
     }

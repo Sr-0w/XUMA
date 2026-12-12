@@ -312,6 +312,9 @@ pub struct Images {
     /// (`unshown_copies`), kept as slots change instead of looked for over every image.
     view_owner: HashMap<u64, u64, BuildHasherDefault<Fx>>,
     idle: IdleCopies,
+    /// Image views a slot stopped showing since `unshown_copies` last looked (`view_left`), told
+    /// by the descriptor writer: owned here, no lock.
+    left: Vec<u64>,
     /// Inline slots made null because the image they showed ended (`take_unshown_inline`): their
     /// owner forgets them, so that no lookup finds a null slot for a view it would make again.
     unshown_inline: Vec<u32>,
@@ -1433,7 +1436,7 @@ impl Images {
     /// is written or it ends. The cost is that of the slots that changed, not of the images.
     pub fn unshown_copies(&mut self) -> Vec<(u64, u64)> {
         let Some(heap) = self.heap.as_ref() else { return Vec::new() };
-        for raw in heap.take_left() {
+        for raw in std::mem::take(&mut self.left) {
             let Some(&id) = self.view_owner.get(&raw) else { continue };
             let Some(i) = self.by_id.get(&id) else { continue };
             if !i.fresh && idle_kind(i) && !i.shown_at.slots().iter().any(|&s| heap.shows(s).is_some_and(|v| i.views.iter().any(|x| x.1 == v))) {
@@ -1441,6 +1444,15 @@ impl Images {
             }
         }
         self.idle.largest_first()
+    }
+
+    /// A slot stopped showing image view `raw` (the heap's writes return it): looked at by the
+    /// reclaimer's next `unshown_copies`.
+    #[inline]
+    pub fn view_left(&mut self, raw: u64) {
+        if self.view_owner.contains_key(&raw) {
+            self.left.push(raw);
+        }
     }
 
     /// The inline slots made null since the last call because the image they showed ended.

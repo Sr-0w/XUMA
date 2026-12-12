@@ -111,13 +111,13 @@ fn main() {
     images.make(&g, 30, info(30)).expect("image");
     let Some(xuma_render::images::TexView::View(v)) = images.view(&g, 30, true, None) else { panic!("view") };
     for _ in 0..10_000 {
-        heap.image_view(&g, entry, true, v, vk::ImageLayout::GENERAL);
+        let _ = heap.image_view(&g, entry, true, v, vk::ImageLayout::GENERAL);
         images.shown(30, entry);
     }
-    heap.image_view(&g, inline, true, v, vk::ImageLayout::GENERAL);
+    let _ = heap.image_view(&g, inline, true, v, vk::ImageLayout::GENERAL);
     images.shown(30, inline);
     check(heap.shows(entry) == Some(v) && heap.shows(inline) == Some(v), "the heap knows the view each slot shows");
-    heap.null_view(inline);
+    let _ = heap.null_view(inline);
     // It ends behind submission 3; 4 is submitted too.
     images.gone(30, 3);
     let (destroyed, stale) = (images.stats.destroyed, images.stats.stale_descriptors);
@@ -133,9 +133,9 @@ fn main() {
     // views go with it.
     images.make(&g, 31, info(31)).expect("image");
     let Some(xuma_render::images::TexView::View(v)) = images.view(&g, 31, true, None) else { panic!("view") };
-    heap.image_view(&g, entry, true, v, vk::ImageLayout::GENERAL);
+    let _ = heap.image_view(&g, entry, true, v, vk::ImageLayout::GENERAL);
     images.shown(31, entry);
-    heap.null_view(entry);
+    let _ = heap.null_view(entry);
     let image = images.get(31).expect("image").image;
     let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
     let mut usage = vk::ImageViewUsageCreateInfo::default().usage(vk::ImageUsageFlags::SAMPLED);

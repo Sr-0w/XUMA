@@ -110,7 +110,7 @@ fn main() {
         let (target, target_view, _) = image(vk::ImageUsageFlags::COLOR_ATTACHMENT);
         // The texture's descriptor in the inline arena and its record's entry in the placed table.
         let slot = VIEWS_AT + VIEW_ENTRIES + 631;
-        heap.image_view(&g, slot, true, tex_view, vk::ImageLayout::GENERAL);
+        let _ = heap.image_view(&g, slot, true, tex_view, vk::ImageLayout::GENERAL);
         heap.set_placed(placed_hash(RECORD[1], RECORD[2]).0, RECORD[1], RECORD[2], slot);
         let sampler = d.create_sampler(&vk::SamplerCreateInfo::default().mag_filter(vk::Filter::LINEAR).min_filter(vk::Filter::LINEAR).max_lod(vk::LOD_CLAMP_NONE), None).expect("vulkan");
         for i in 0..16 {
