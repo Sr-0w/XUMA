@@ -1050,8 +1050,8 @@ impl Renderer {
         self.reach();
         for id in std::mem::take(&mut self.refill) {
             if let Some(i) = self.images.get(id) {
-                { let t_fill = std::time::Instant::now(); if self.fills.fill(&self.g, &mut setup, i, value) == crate::fill::Filled::Later { self.refill.push(id); } self.counts.fill_us += t_fill.elapsed().as_micros() as u64; }
-            }
+                { let t_fill = std::time::Instant::now(); if self.fills.refill_owed(&self.g, &mut setup, id, i, value) == crate::fill::Filled::Later { self.refill.push(id); } self.counts.fill_us += t_fill.elapsed().as_micros() as u64; }
+            } else { self.fills.forget(id); }
             self.print_fill(id);
             if xuma_debug::on(xuma_debug::Cat::Fill) {
                 xuma_debug::record(xuma_debug::Cat::Fill, "refill", id, value, 0);

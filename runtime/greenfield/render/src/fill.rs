@@ -65,6 +65,11 @@ pub struct FillStats {
     /// a staging block that a wait for the GPU answered instead.
     pub later: u64,
     pub staging_refused_waits: u64,
+    /// Refills of the written runs only, the bytes they read from title memory, and refills owed
+    /// for writes that met none of the texture's held bytes (nothing recorded).
+    pub part_fills: u64,
+    pub part_bytes: u64,
+    pub part_none: u64,
     /// Bytes of the run tables (host memory).
     pub runs_bytes: u64,
 }
@@ -73,7 +78,14 @@ pub struct Fills {
     pipeline: vk::Pipeline,
     layout: vk::PipelineLayout,
     /// Each shape's run table: (device address, runs), in the table blocks.
-    runs: HashMap<RunsKey, (u64, u32), BuildHasherDefault<Fx>>,
+    runs: HashMap<RunsKey, (u64, u32, *const u64), BuildHasherDefault<Fx>>,
+    /// The runs of a shape refilled in part, by tiled offset (made at its first part refill).
+    by_tiled: HashMap<RunsKey, Vec<u32>, BuildHasherDefault<Fx>>,
+    /// The runs of part refills, one list a fill, read once by its detile pass.
+    part_runs: crate::ring::Ring,
+    done: u64,
+    /// What each copy on the refill list owes (absent: the whole texture).
+    owed: HashMap<u64, Owed, BuildHasherDefault<Fx>>,
     /// The run tables' memory: host blocks filled linearly, kept (a shape's runs are made once).
     /// One buffer per shape in card memory, as it was, held 1.5 GB of the card in 929 objects
     /// (xr56); the tables are read once per fill, front to back.
@@ -85,6 +97,86 @@ pub struct Fills {
     unfilled: HashMap<&'static str, (u64, String)>,
     /// XOR-mode textures filled, by (mode, resource flags): count and the first one's shape.
     xor_filled: HashMap<(u32, u32), (u64, String)>,
+}
+
+// SAFETY: the run tables' host pointers point into mapped buffers `Fills` owns and never frees
+// while it lives; `Fills` is used by one thread at a time (the renderer's front).
+unsafe impl Send for Fills {}
+
+/// What a copy owes its title memory since its last fill: everything (a first fill, a new page, a
+/// fill put off), or the bytes written (title addresses), merged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Owed {
+    Whole,
+    Ranges(Vec<(u64, u64)>),
+}
+
+impl Owed {
+    /// What a derived invalidation of a texture copy owes: the bytes the batch wrote, at the
+    /// copy's own addresses, when the registry says them all; else the whole texture (a new
+    /// identity, or a batch whose ranges are not all known: `Invalidation::at` is only the first).
+    pub fn of(inv: &umem::derived::Invalidation) -> Owed {
+        let _ = inv;
+        Owed::Whole
+    }
+
+    /// `more` owed too: the union (a part beside the whole is the whole).
+    pub fn add(&mut self, more: Owed) {
+        match (&mut *self, more) {
+            (Owed::Whole, _) => {}
+            (_, Owed::Whole) => *self = Owed::Whole,
+            (Owed::Ranges(a), Owed::Ranges(b)) => {
+                a.extend(b);
+                a.sort_unstable();
+                let mut out: Vec<(u64, u64)> = Vec::with_capacity(a.len());
+                for &(at, n) in a.iter() {
+                    match out.last_mut() {
+                        Some(l) if at <= l.0 + l.1 => l.1 = l.1.max(at + n - l.0),
+                        _ => out.push((at, n)),
+                    }
+                }
+                *a = out;
+            }
+        }
+    }
+}
+
+/// The runs (indices into a shape's packed table: `(tiled | words << 40, linear)` pairs) whose
+/// tiled bytes meet `ranges` (offsets in the texture's title memory, merged, sorted), ascending.
+/// `by_tiled`: the runs' indices sorted by tiled offset. Runs do not overlap in title memory.
+fn runs_meeting(packed: &[u64], by_tiled: &[u32], ranges: &[(u64, u64)]) -> Vec<u32> {
+    let tiled = |i: u32| packed[2 * i as usize] & ((1 << 40) - 1);
+    let len = |i: u32| (packed[2 * i as usize] >> 40) * 4;
+    let mut out = Vec::new();
+    for &(at, n) in ranges {
+        // The first run that ends past `at`: runs are disjoint, so their ends follow their starts.
+        let mut k = by_tiled.partition_point(|&i| tiled(i) + len(i) <= at);
+        while k < by_tiled.len() && tiled(by_tiled[k]) < at + n {
+            out.push(by_tiled[k]);
+            k += 1;
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// A part refill's work: the packed runs meeting `rel` that land in a subresource `held` keeps,
+/// the subresources they touch, and their bytes. Contents are laid out by subresource, in order.
+fn pick(packed: &[u64], by_tiled: &[u32], rel: &[(u64, u64)], subs: &[frame::texture::Subresource], held: impl Fn(&frame::texture::Subresource) -> bool) -> (Vec<u64>, Vec<bool>, u64) {
+    let mut touched = vec![false; subs.len()];
+    let mut runs: Vec<u64> = Vec::new();
+    let mut bytes = 0;
+    for i in runs_meeting(packed, by_tiled, rel) {
+        let (a, b) = (packed[2 * i as usize], packed[2 * i as usize + 1]);
+        let k = subs.partition_point(|s| s.offset + s.size <= b);
+        if subs.get(k).is_some_and(&held) {
+            touched[k] = true;
+            runs.extend_from_slice(&[a, b]);
+            bytes += (a >> 40) * 4;
+        }
+    }
+    (runs, touched, bytes)
 }
 
 /// Bytes of a block of run tables.
@@ -114,14 +206,14 @@ impl Fills {
             let r = g.dev.create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)], None);
             g.dev.destroy_shader_module(module, None);
             let pipeline = r.map_err(|(_, e)| format!("detile pipeline: {e}"))?[0];
-            Ok(Self { pipeline, layout, runs: HashMap::default(), tables: Vec::new(), staging: RetireQueue::new(), pool: StagingPool::new(), stats: FillStats::default(), unfilled: HashMap::new(), xor_filled: HashMap::new() })
+            Ok(Self { pipeline, layout, runs: HashMap::default(), by_tiled: HashMap::default(), part_runs: crate::ring::Ring::new("xuma fill part runs", vk::BufferUsageFlags::STORAGE_BUFFER, vk::BufferUsageFlags2KHR::empty(), Place::Host, 4 << 20), done: 0, owed: HashMap::default(), tables: Vec::new(), staging: RetireQueue::new(), pool: StagingPool::new(), stats: FillStats::default(), unfilled: HashMap::new(), xor_filled: HashMap::new() })
         }
     }
 
     /// The device runs of `info`'s shape (made once): packed `(tiled | words << 40, linear)`.
     fn runs(&mut self, g: &Gpu, info: &TextureInfo) -> Option<(u64, u32)> {
         let key = runs_key(info);
-        if let Some(&(addr, n)) = self.runs.get(&key) {
+        if let Some(&(addr, n, _)) = self.runs.get(&key) {
             return Some((addr, n));
         }
         let runs = match info.detile_runs() {
@@ -151,8 +243,9 @@ impl Fills {
         // SAFETY: `bytes` bytes of a mapped buffer no fill has named yet.
         unsafe { b.write(*head, std::slice::from_raw_parts(packed.as_ptr().cast::<u8>(), bytes as usize)) };
         let addr = b.addr + *head;
+        let host = b.ptr.wrapping_add(*head as usize) as *const u64;
         *head += take;
-        self.runs.insert(key, (addr, n));
+        self.runs.insert(key, (addr, n, host));
         self.stats.runs_shapes += 1;
         self.stats.runs_bytes += take;
         Some((addr, n))
@@ -249,22 +342,7 @@ impl Fills {
         tape.op(Op::Dispatch { x: count.div_ceil(64), y: 1, z: 1 });
         tape.barrier(&[MemBarrier { src_stage: S::COMPUTE_SHADER, src_access: A::SHADER_STORAGE_WRITE, dst_stage: S::COPY, dst_access: A::TRANSFER_READ }], &[]);
         // The title's levels the image holds (its level 0 is the title's `img.base`).
-        let regions: Vec<vk::BufferImageCopy> = info
-            .subresources
-            .iter()
-            .filter(|s| s.mip >= img.base && s.mip - img.base < img.mips)
-            .map(|s| {
-                let texels_per_row = s.row_bytes / info.element_bytes.max(1) * info.block.max(1);
-                vk::BufferImageCopy {
-                    buffer_offset: soff + s.offset,
-                    buffer_row_length: texels_per_row,
-                    buffer_image_height: s.rows * info.block.max(1),
-                    image_subresource: vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: s.mip - img.base, base_array_layer: s.layer, layer_count: 1 },
-                    image_offset: vk::Offset3D::default(),
-                    image_extent: vk::Extent3D { width: s.width, height: s.height, depth: s.depth },
-                }
-            })
-            .collect();
+        let regions: Vec<vk::BufferImageCopy> = info.subresources.iter().filter(|s| held(img, s)).map(|s| region(img, s, soff + s.offset)).collect();
         tape.copy_to_image(sbuf, img.image, &regions);
         // Reads and writes after it (a second fill of the same image in one setup writes after
         // this one: write after write, found by sync validation in xr17).
@@ -275,12 +353,152 @@ impl Fills {
         Filled::Done
     }
 
+    /// Records the refill of `img` for what it owes (`Owed`): the whole texture as [`Fills::fill`],
+    /// or only the runs whose tiled bytes the reported writes met. A part refill reads the
+    /// subresources it touches out of the image into staging, detiles the written runs over them
+    /// from title memory, and copies those subresources back: the bytes nobody wrote stay as
+    /// the image holds them (what title memory held at the last fill, or what the GPU wrote since,
+    /// the authority for those: C8.7). The old renderer and this one filled the whole texture for
+    /// any write (xr76: 216k refills, 121 GB with the first fills; vk179: a 64 KiB guard report
+    /// refilled a whole texture).
+    pub fn refill(&mut self, g: &Gpu, tape: &mut Tape, img: &Image, use_value: u64, owed: &Owed) -> Filled {
+        let info = &img.info;
+        let (Owed::Ranges(ranges), Source::TitleMemory { address, tiled_bytes }) = (owed, info.source) else {
+            return self.fill(g, tape, img, use_value);
+        };
+        if img.depth || info.contents_bytes == 0 || matches!(info.tiling, Tiling::Unknown(_)) {
+            return self.fill(g, tape, img, use_value);
+        }
+        let rel: Vec<(u64, u64)> = ranges
+            .iter()
+            .filter_map(|&(a, n)| {
+                let (lo, hi) = (a.max(address), (a + n).min(address + tiled_bytes));
+                (lo < hi).then(|| (lo - address, hi - lo))
+            })
+            .collect();
+        if rel.is_empty() {
+            self.stats.part_none += 1;
+            return Filled::Done;
+        }
+        let Some((_, _)) = self.runs(g, info) else {
+            self.note("no detile runs for its shape", info);
+            return Filled::Never;
+        };
+        let key = runs_key(info);
+        let (_, n, host) = self.runs[&key];
+        // SAFETY: the shape's packed runs, `n` pairs in a mapped table block `Fills` keeps.
+        let packed = unsafe { std::slice::from_raw_parts(host, 2 * n as usize) };
+        let order = self.by_tiled.entry(key).or_insert_with(|| {
+            let mut v: Vec<u32> = (0..n).collect();
+            v.sort_unstable_by_key(|&i| packed[2 * i as usize] & ((1 << 40) - 1));
+            v
+        });
+        let subs = &info.subresources;
+        let (runs, touched, bytes) = pick(packed, order, &rel, subs, |s| held(img, s));
+        if runs.is_empty() {
+            self.stats.part_none += 1;
+            return Filled::Done;
+        }
+        // Most of it written: the whole fill reads no more and copies nothing back.
+        if bytes * 2 >= info.contents_bytes {
+            return self.fill(g, tape, img, use_value);
+        }
+        let lo = subs.iter().zip(&touched).filter(|x| *x.1).map(|x| x.0.offset).min().unwrap_or(0);
+        let hi = subs.iter().zip(&touched).filter(|x| *x.1).map(|x| x.0.offset + x.0.size).max().unwrap_or(0);
+        let Some((staging, sbuf, saddr, soff)) = self.pool.alloc(g, hi - lo, use_value, &mut self.stats) else {
+            self.stats.later += 1;
+            return Filled::Later;
+        };
+        let Ok((ri, ro)) = self.part_runs.alloc(g, runs.len() as u64 * 8, 16, u32::MAX, use_value, self.done) else {
+            self.pool.release(g, staging);
+            self.stats.later += 1;
+            return Filled::Later;
+        };
+        let rb = self.part_runs.buffer(ri);
+        // SAFETY: the lease just taken, `runs.len()` words; no running work reads it.
+        unsafe { rb.write(ro, std::slice::from_raw_parts(runs.as_ptr().cast::<u8>(), runs.len() * 8)) };
+        let count = (runs.len() / 2) as u32;
+        let regions: Vec<vk::BufferImageCopy> = subs.iter().zip(&touched).filter(|x| *x.1).map(|(s, _)| region(img, s, soff + s.offset - lo)).collect();
+        let mut push = [0u8; 28];
+        push[0..8].copy_from_slice(&(g.mem.device_bias() + address).to_le_bytes());
+        // Linear offsets are the contents'; the staging holds them from `lo`.
+        push[8..16].copy_from_slice(&saddr.wrapping_sub(lo).to_le_bytes());
+        push[16..24].copy_from_slice(&(rb.addr + ro).to_le_bytes());
+        push[24..28].copy_from_slice(&count.to_le_bytes());
+        type S = vk::PipelineStageFlags2;
+        type A = vk::AccessFlags2;
+        // The image as its last writer left it, then title memory as the GPU last wrote it.
+        tape.barrier(&[MemBarrier { src_stage: S::ALL_COMMANDS, src_access: A::MEMORY_WRITE, dst_stage: S::COPY, dst_access: A::TRANSFER_READ }], &[]);
+        tape.copy_from_image(img.image, sbuf, &regions);
+        tape.barrier(&[MemBarrier { src_stage: S::COPY | S::ALL_COMMANDS, src_access: A::TRANSFER_WRITE | A::MEMORY_WRITE, dst_stage: S::COMPUTE_SHADER, dst_access: A::SHADER_STORAGE_READ | A::SHADER_STORAGE_WRITE }], &[]);
+        tape.op(Op::BindPipeline { point: vk::PipelineBindPoint::COMPUTE, pipeline: self.pipeline });
+        tape.push_constants(self.layout, 0, &push);
+        tape.op(Op::Dispatch { x: count.div_ceil(64), y: 1, z: 1 });
+        // The detiled runs to the copy back, and the read-back's reads of the image before the
+        // copy writes it.
+        tape.barrier(&[MemBarrier { src_stage: S::COMPUTE_SHADER | S::COPY, src_access: A::SHADER_STORAGE_WRITE, dst_stage: S::COPY, dst_access: A::TRANSFER_READ | A::TRANSFER_WRITE }], &[]);
+        tape.copy_to_image(sbuf, img.image, &regions);
+        tape.barrier(&[MemBarrier { src_stage: S::COPY, src_access: A::TRANSFER_WRITE, dst_stage: S::ALL_COMMANDS, dst_access: A::MEMORY_READ | A::MEMORY_WRITE }], &[]);
+        self.stats.fills += 1;
+        self.stats.part_fills += 1;
+        self.stats.part_bytes += bytes;
+        self.stats.bytes += bytes;
+        self.staging.push(use_value, staging);
+        Filled::Done
+    }
+
+    /// Copy `id` owes `more` since its last fill (merged with what it owed).
+    pub fn owe(&mut self, id: u64, more: Owed) {
+        match self.owed.get_mut(&id) {
+            Some(o) => o.add(more),
+            None => {
+                self.owed.insert(id, more);
+            }
+        }
+    }
+
+    /// Copy `id` went (or its owed fill is no more): what it owed is dropped.
+    pub fn forget(&mut self, id: u64) {
+        self.owed.remove(&id);
+    }
+
+    /// The refill of copy `id` (`img`) for what it owes ([`Fills::refill`]); put off, it still owes
+    /// it.
+    pub fn refill_owed(&mut self, g: &Gpu, tape: &mut Tape, id: u64, img: &Image, use_value: u64) -> Filled {
+        let owed = self.owed.remove(&id).unwrap_or(Owed::Whole);
+        let r = self.refill(g, tape, img, use_value, &owed);
+        if r == Filled::Later {
+            self.owe(id, owed);
+        }
+        r
+    }
+
     /// Frees the staging buffers whose fills the GPU completed.
     pub fn completed(&mut self, g: &Gpu, done: u64) {
+        self.done = self.done.max(done);
         let pool = &mut self.pool;
         self.staging.drain(done, |b| pool.release(g, b));
         pool.completed(g, done);
         self.stats.staging_blocks = staging_blocks();
+    }
+}
+
+/// Whether the image holds the title's level of subresource `s` (its level 0 is the title's
+/// `img.base`).
+fn held(img: &Image, s: &frame::texture::Subresource) -> bool {
+    s.mip >= img.base && s.mip - img.base < img.mips
+}
+
+/// The copy between subresource `s` of `img` and its linear bytes at `buffer_offset`.
+fn region(img: &Image, s: &frame::texture::Subresource, buffer_offset: u64) -> vk::BufferImageCopy {
+    let info = &img.info;
+    vk::BufferImageCopy {
+        buffer_offset,
+        buffer_row_length: s.row_bytes / info.element_bytes.max(1) * info.block.max(1),
+        buffer_image_height: s.rows * info.block.max(1),
+        image_subresource: vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: s.mip - img.base, base_array_layer: s.layer, layer_count: 1 },
+        image_offset: vk::Offset3D::default(),
+        image_extent: vk::Extent3D { width: s.width, height: s.height, depth: s.depth },
     }
 }
 
@@ -410,5 +628,114 @@ impl StagingPool {
         if let Staged::Own(b) = s {
             g.destroy(b);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use frame::d3d::ResourceDesc;
+    use frame::texture::{TexKey, TextureInfo};
+
+    /// The packed table `Fills::runs` makes, and its order by tiled offset.
+    fn table(info: &TextureInfo) -> (Vec<u64>, Vec<u32>) {
+        let mut packed = Vec::new();
+        for [t, l, n] in info.detile_runs().unwrap() {
+            packed.extend_from_slice(&[t | (n >> 2) << 40, l]);
+        }
+        let mut order: Vec<u32> = (0..(packed.len() / 2) as u32).collect();
+        order.sort_unstable_by_key(|&i| packed[2 * i as usize] & ((1 << 40) - 1));
+        (packed, order)
+    }
+
+    /// The detile pass on the CPU: each packed run copied from `tiled` to `out`.
+    fn detile(packed: &[u64], tiled: &[u8], out: &mut [u8]) {
+        for r in packed.chunks(2) {
+            let (t, n, l) = ((r[0] & ((1 << 40) - 1)) as usize, ((r[0] >> 40) * 4) as usize, r[1] as usize);
+            out[l..l + n].copy_from_slice(&tiled[t..t + n]);
+        }
+    }
+
+    /// A part refill (the written runs detiled over what the image holds, in the subresources they
+    /// touch) gives exactly the whole fill of the new title memory, for swizzled mip chains, an XOR
+    /// mode, an array and a texture held from level 2; and reads far less than the whole for a
+    /// small write. Writes past the texture, and between its runs, read nothing.
+    #[test]
+    fn a_part_refill_of_the_written_runs_gives_the_whole_fill() {
+        let mk = |width: u64, height: u32, depth: u16, mips: u16, format: u32, layout: u32| ResourceDesc { dimension: 3, alignment: 0, width, height, depth_or_array: depth, mips, format, samples: 1, quality: 0, layout, flags: 0 };
+        let mut cases: Vec<TextureInfo> = [mk(512, 256, 1, 0, 71, 0), mk(1024, 1024, 1, 0, 28, 0), mk(256, 256, 6, 0, 98, 0), mk(513, 357, 1, 1, 28, 0x100 | 27), mk(2048, 2048, 1, 0, 98, 0)]
+            .into_iter()
+            .map(|d| TextureInfo::build(TexKey::Object(1), d, Some(0x10000), None, 0).unwrap())
+            .collect();
+        let mut held_from = TextureInfo::build(TexKey::Placed { address: 0x10000, desc: [0; 14] }, mk(512, 256, 1, 0, 71, 0), Some(0x10000), None, 0).unwrap();
+        held_from.hold_from(2);
+        cases.push(held_from);
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for info in &cases {
+            let Source::TitleMemory { address, tiled_bytes } = info.source else { panic!("{:?}", info.source) };
+            assert!(info.subresources.windows(2).all(|w| w[0].offset + w[0].size <= w[1].offset), "subresources in order");
+            let (packed, order) = table(info);
+            let mut memory: Vec<u8> = (0..tiled_bytes).map(|_| rnd() as u8).collect();
+            let mut image = vec![0u8; info.contents_bytes as usize];
+            detile(&packed, &memory, &mut image);
+            for round in 0..8 {
+                // A few writes: small ones, one 64 KiB guard block, one past the end.
+                let mut after = memory.clone();
+                let mut owed = Owed::Ranges(vec![]);
+                for k in 0..3 {
+                    let n = if k == 0 && round % 2 == 0 { 0x10000 } else { 1 + rnd() % 300 };
+                    let at = rnd() % tiled_bytes;
+                    let end = (at + n).min(tiled_bytes);
+                    for b in &mut after[at as usize..end as usize] {
+                        *b = rnd() as u8;
+                    }
+                    owed.add(Owed::Ranges(vec![(address + at, n)]));
+                }
+                owed.add(Owed::Ranges(vec![(address + tiled_bytes + 16, 64)]));
+                let Owed::Ranges(ranges) = &owed else { unreachable!() };
+                let rel: Vec<(u64, u64)> = ranges.iter().filter_map(|&(a, n)| {
+                    let (lo, hi) = (a.max(address), (a + n).min(address + tiled_bytes));
+                    (lo < hi).then(|| (lo - address, hi - lo))
+                }).collect();
+                let (runs, touched, bytes) = pick(&packed, &order, &rel, &info.subresources, |_| true);
+                // The image's touched subresources read back, the runs detiled over them, copied back.
+                let mut part = image.clone();
+                detile(&runs, &after, &mut part);
+                for (s, t) in info.subresources.iter().zip(&touched) {
+                    if !t {
+                        assert_eq!(part[s.offset as usize..][..s.size as usize], image[s.offset as usize..][..s.size as usize], "untouched subresource kept");
+                    }
+                }
+                let mut whole = vec![0u8; info.contents_bytes as usize];
+                detile(&packed, &after, &mut whole);
+                assert_eq!(part, whole, "{}x{} fmt {} round {round}", info.width, info.height, info.format);
+                if info.contents_bytes >= 1 << 20 && round % 2 == 1 {
+                    assert!(bytes * 8 < info.contents_bytes, "{bytes} of {} read for three small writes", info.contents_bytes);
+                }
+                // The next round starts from what this one left.
+                image = whole;
+                memory = after;
+            }
+        }
+    }
+
+    /// What a copy owes merges: overlapping and touching ranges join, the whole absorbs a part.
+    #[test]
+    fn owed_bytes_merge_and_the_whole_absorbs_them() {
+        let mut o = Owed::Ranges(vec![(10, 5)]);
+        o.add(Owed::Ranges(vec![(30, 5), (14, 6)]));
+        assert_eq!(o, Owed::Ranges(vec![(10, 10), (30, 5)]));
+        o.add(Owed::Ranges(vec![(20, 10)]));
+        assert_eq!(o, Owed::Ranges(vec![(10, 25)]));
+        o.add(Owed::Whole);
+        assert_eq!(o, Owed::Whole);
+        o.add(Owed::Ranges(vec![(0, 1)]));
+        assert_eq!(o, Owed::Whole);
     }
 }

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use ash::vk;
 use frame::d3d::ResourceDesc;
 use frame::texture::{TexKey, TextureInfo};
-use xuma_render::fill::Fills;
+use xuma_render::fill::{Fills, Owed};
 use xuma_render::gpu::{Gpu, Place};
 use xuma_render::images::Images;
 use xuma_render::tape::{Scratch, Tape};
@@ -31,6 +31,7 @@ fn main() {
     let len: u64 = 64 << 20;
     let base = umem::reserve(Some(0x3_0000_0000), len).expect("reserve");
     let _block = mem.commit(umem::Kind::GttCached, base, len).expect("commit");
+    let mut parts = 0u64;
     let mut seed = 0x9e37_79b9_7f4a_7c15u64;
     let mut rnd = || {
         seed ^= seed << 13;
@@ -66,14 +67,35 @@ fn main() {
             let v = rnd().to_le_bytes();
             c.copy_from_slice(&v[..c.len()]);
         }
-        let expected = info.detile_counted(tiled);
         let id = k as u64 + 1;
         images.make(&g, id, info.clone()).expect("image");
         let img = images.get(id).expect("made");
         let contents = info.contents_bytes;
         let readback = g.buffer(umem::budget::Account::Staging, contents, vk::BufferUsageFlags::TRANSFER_DST, Place::Upload).expect("readback");
+        // Pass 0: the first fill. Pass 1: the title writes three small ranges (one a 64 KiB guard
+        // block, clipped to the texture) and the copy is refilled for those bytes only
+        // (`Fills::refill`): the image must equal the whole detile of the new title memory.
+        for pass in 0..2u64 {
         let mut tape = Tape::default();
-        let filled = fills.fill(&g, &mut tape, img, 1) == xuma_render::fill::Filled::Done;
+        let parts_before = fills.stats.part_fills;
+        let (expected, filled) = if pass == 0 {
+            (info.detile_counted(tiled), fills.fill(&g, &mut tape, img, 1) == xuma_render::fill::Filled::Done)
+        } else {
+            let mut ranges = vec![];
+            for n in [0x10000u64, 24, 200] {
+                let off = (rnd() % tiled_bytes) & !3;
+                let end = (off + n).min(tiled_bytes);
+                for b in &mut tiled[off as usize..end as usize] {
+                    *b = rnd() as u8;
+                }
+                ranges.push((at + off, end - off));
+            }
+            let mut owed = Owed::Ranges(vec![]);
+            owed.add(Owed::Ranges(ranges));
+            (info.detile_counted(tiled), fills.refill(&g, &mut tape, img, 2, &owed) == xuma_render::fill::Filled::Done)
+        };
+        let part = fills.stats.part_fills > parts_before;
+        parts += u64::from(part);
         // SAFETY: one-time command buffer on this thread; every handle lives until the wait.
         unsafe {
             let cb = g.dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).expect("cb")[0];
@@ -87,7 +109,9 @@ fn main() {
                 .new_layout(vk::ImageLayout::GENERAL)
                 .image(img.image)
                 .subresource_range(range);
-            g.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&to_general)));
+            if pass == 0 {
+                g.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&to_general)));
+            }
             tape.record(&g.dev, &db, &mesh, None, None, None, cb, &mut Scratch::default());
             let regions: Vec<vk::BufferImageCopy> = info
                 .subresources
@@ -124,16 +148,23 @@ fn main() {
         let ok = filled && expected.as_deref() == Some(got);
         let wrong = expected.as_ref().map_or(usize::MAX, |e| e.iter().zip(got).filter(|(a, b)| a != b).count());
         println!(
-            "{} {w}x{h} layers {layers} mips {mips} fmt {format} layout {layout:#x}: tiling {:?}, {} B tiled, {} B contents, {wrong} bytes differ",
+            "{} {} {w}x{h} layers {layers} mips {mips} fmt {format} layout {layout:#x}: tiling {:?}, {} B tiled, {} B contents, {wrong} bytes differ",
             if ok { "ok  " } else { "FAIL" },
+            if pass == 0 { "fill        " } else if part { "part refill " } else { "whole refill" },
             info.tiling,
             tiled_bytes,
             contents
         );
         failures += usize::from(!ok);
+        }
         g.destroy(readback);
         at = (at + tiled_bytes + 0xffff) & !0xffff;
     }
-    println!("fills {} ({} B), runs shapes {}, {failures} failure(s)", fills.stats.fills, fills.stats.bytes, fills.stats.runs_shapes);
+    // At least one shape is large enough for three small writes to take the part path.
+    if parts == 0 {
+        println!("FAIL no refill took the part path");
+        failures += 1;
+    }
+    println!("fills {} ({} B), part refills {} ({} B), runs shapes {}, {failures} failure(s)", fills.stats.fills, fills.stats.bytes, fills.stats.part_fills, fills.stats.part_bytes, fills.stats.runs_shapes);
     std::process::exit(i32::from(failures != 0));
 }

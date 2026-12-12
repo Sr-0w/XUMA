@@ -68,6 +68,7 @@ impl Renderer {
             if !self.refill.contains(&id) {
                 self.refill.push(id);
             }
+            self.fills.owe(id, crate::fill::Owed::of(&inv));
             self.counts.refills += 1;
         }
         // Registered again before the refills that follow are recorded, and before any later
@@ -176,9 +177,11 @@ impl Renderer {
                 self.counts.fill_us += t_fill.elapsed().as_micros() as u64;
             }
             self.refill.retain(|&r| r != id);
+            self.fills.forget(id);
             // Put off for want of staging memory: tried again at the next submission.
             if later {
                 self.refill.push(id);
+                self.fills.owe(id, crate::fill::Owed::Whole);
             }
             self.print_fill(id);
             if xuma_debug::on(xuma_debug::Cat::Fill) {
