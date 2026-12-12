@@ -270,7 +270,7 @@ impl Renderer {
         // Decided before any pipeline or image is made (images.rs).
         crate::images::alpha8_native(&g);
         let heap = Arc::new(Heap::new(&g)?);
-        let lim = SamplerLimits { max_aniso: g.limits.max_sampler_anisotropy, max_bias: g.limits.max_sampler_lod_bias, custom_border: true };
+        let lim = SamplerLimits::of(&g);
         for l in crate::pipelines::claim_cache(&g, contract)? {
             eprintln!("xuma-render: {l}");
         }
@@ -638,7 +638,7 @@ impl Renderer {
             let s = match self.samplers.get(&key) {
                 Some(&s) => s,
                 None => {
-                    let lim = SamplerLimits { max_aniso: self.g.limits.max_sampler_anisotropy, max_bias: self.g.limits.max_sampler_lod_bias, custom_border: true };
+                    let lim = SamplerLimits::of(&self.g);
                     match crate::sampler::make(&self.g.dev, &crate::sampler::state(&desc, &lim)) {
                         Ok(s) => {
                             self.samplers.insert(key, s);

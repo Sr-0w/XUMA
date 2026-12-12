@@ -100,6 +100,47 @@ pub struct SamplerLimits {
     pub custom_border: bool,
 }
 
+impl SamplerLimits {
+    /// The device's limits: anisotropy and bias, and custom border colours only where
+    /// VK_EXT_custom_border_color is enabled (umem). Also arms the custom border budget
+    /// ([`make`]) with the device's `maxCustomBorderColorSamplers`.
+    pub fn of(g: &crate::gpu::Gpu) -> SamplerLimits {
+        // One device per process: asked once (the extension list is enumerated).
+        static LIMITS: std::sync::OnceLock<SamplerLimits> = std::sync::OnceLock::new();
+        *LIMITS.get_or_init(|| Self::query(g))
+    }
+
+    fn query(g: &crate::gpu::Gpu) -> SamplerLimits {
+        let custom_border = g.mem.has_custom_border_color();
+        if custom_border {
+            let mut cb = vk::PhysicalDeviceCustomBorderColorPropertiesEXT::default();
+            let mut p = vk::PhysicalDeviceProperties2::default().push_next(&mut cb);
+            // SAFETY: a query on the live physical device; the chain lives across the call.
+            unsafe { g.instance.get_physical_device_properties2(g.pdev, &mut p) };
+            let max = cb.max_custom_border_color_samplers;
+            CUSTOM_BORDER_ROOM.get_or_init(|| std::sync::atomic::AtomicU32::new(max));
+        }
+        SamplerLimits { max_aniso: g.limits.max_sampler_anisotropy, max_bias: g.limits.max_sampler_lod_bias, custom_border }
+    }
+}
+
+/// Custom border colour samplers the device can still make (its `maxCustomBorderColorSamplers`
+/// less those made; samplers are made once per distinct description and kept).
+static CUSTOM_BORDER_ROOM: std::sync::OnceLock<std::sync::atomic::AtomicU32> = std::sync::OnceLock::new();
+
+/// Takes room for one custom border colour sampler; false when the device has none left (or
+/// no budget was armed).
+fn custom_border_room() -> bool {
+    CUSTOM_BORDER_ROOM.get().is_some_and(|r| r.fetch_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |n| n.checked_sub(1)).is_ok())
+}
+
+/// The border a sampler is made with when its custom colour finds no room: the colour cannot
+/// be expressed (rule 32), transparent black taken.
+fn without_custom(s: &SamplerState) -> SamplerState {
+    umem::loud::fail("xuma-render: a custom border colour sampler past the device's limit (transparent black taken)", || format!("{:?}", s.custom_border));
+    SamplerState { border: vk::BorderColor::FLOAT_TRANSPARENT_BLACK, custom_border: None, ..*s }
+}
+
 /// The Vulkan sampler state of `d`: create info fields, the reduction mode, and the custom border
 /// colour when one is needed.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -167,7 +208,10 @@ pub fn state(d: &SamplerDesc, lim: &SamplerLimits) -> SamplerState {
         Some(c) if c == [0.0, 0.0, 0.0, 1.0] => (vk::BorderColor::FLOAT_OPAQUE_BLACK, None),
         Some(c) if c == [1.0; 4] => (vk::BorderColor::FLOAT_OPAQUE_WHITE, None),
         Some(c) if lim.custom_border => (vk::BorderColor::FLOAT_CUSTOM_EXT, Some(c)),
-        Some(_) => (vk::BorderColor::FLOAT_TRANSPARENT_BLACK, None),
+        Some(c) => {
+            umem::loud::fail("xuma-render: a custom border colour without VK_EXT_custom_border_color (transparent black taken)", || format!("{c:?}"));
+            (vk::BorderColor::FLOAT_TRANSPARENT_BLACK, None)
+        }
         None => (
             match d.border {
                 1 => vk::BorderColor::FLOAT_OPAQUE_BLACK,
@@ -199,6 +243,13 @@ pub fn state(d: &SamplerDesc, lim: &SamplerLimits) -> SamplerState {
 
 /// Makes the sampler.
 pub fn make(dev: &ash::Device, s: &SamplerState) -> Result<vk::Sampler, String> {
+    let fallback;
+    let s = if s.custom_border.is_some() && !custom_border_room() {
+        fallback = without_custom(s);
+        &fallback
+    } else {
+        s
+    };
     let mut red = vk::SamplerReductionModeCreateInfo::default().reduction_mode(s.reduction);
     let mut cb = vk::SamplerCustomBorderColorCreateInfoEXT::default();
     let mut ci = vk::SamplerCreateInfo::default()
@@ -291,5 +342,28 @@ mod tests {
         let mut d = desc(0x15);
         d.address = [6, 7, 0];
         assert_eq!(state(&d, &LIM).address, [vk::SamplerAddressMode::CLAMP_TO_EDGE; 3]);
+    }
+
+    /// A custom border colour needs the extension: without it the colour cannot be expressed
+    /// (loud) and transparent black is taken, never a silent stand-in.
+    #[test]
+    fn a_custom_border_without_the_extension_is_transparent_black() {
+        let mut d = desc(0);
+        d.border_rgba = Some([0.5, 0.25, 0.0, 1.0]);
+        let s = state(&d, &SamplerLimits { custom_border: false, ..LIM });
+        assert_eq!((s.border, s.custom_border), (vk::BorderColor::FLOAT_TRANSPARENT_BLACK, None));
+        // Standard colours need nothing.
+        d.border_rgba = Some([1.0; 4]);
+        assert_eq!(state(&d, &SamplerLimits { custom_border: false, ..LIM }).border, vk::BorderColor::FLOAT_OPAQUE_WHITE);
+    }
+
+    /// The custom border budget: none armed, no room; armed, it runs out.
+    #[test]
+    fn the_custom_border_budget_runs_out() {
+        assert!(CUSTOM_BORDER_ROOM.get().is_none() && !custom_border_room());
+        CUSTOM_BORDER_ROOM.get_or_init(|| std::sync::atomic::AtomicU32::new(2));
+        assert!(custom_border_room() && custom_border_room() && !custom_border_room());
+        let s = SamplerState { custom_border: Some([0.5; 4]), border: vk::BorderColor::FLOAT_CUSTOM_EXT, ..state(&desc(0), &LIM) };
+        assert_eq!(without_custom(&s).border, vk::BorderColor::FLOAT_TRANSPARENT_BLACK);
     }
 }
