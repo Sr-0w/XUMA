@@ -80,6 +80,21 @@ fn main() {
     images.completed(&g, 2);
     check(images.stats.blocks == 1 && images.stats.block_bytes_used == 0, "all ended and completed: one empty block kept");
     books.set_cap(umem::Kind::Vram, None);
+
+    // A texture declared is not made (no memory) until a view names it; one that ends before
+    // is never made.
+    let (made, held) = (images.stats.made, books.held(umem::budget::Account::TextureCopy));
+    images.declare(20, info(20), 0);
+    images.declare(21, info(21), 0);
+    check(images.get(20).is_none() && images.waits(20) && images.stats.made == made && books.held(umem::budget::Account::TextureCopy) == held, "a declared texture has no image and no memory");
+    images.gone(21, 2);
+    check(!images.waits(21) && !images.ensure(&g, 21), "a declared texture that ended is never made");
+    let view = images.view(&g, 20, true, None);
+    let (named, errors) = images.take_named();
+    check(view.is_some() && images.get(20).is_some() && named == [20] && errors.is_empty() && images.stats.made_when_named == 1, "its first view makes it, and the owner is told once");
+    let mut fresh = Vec::new();
+    images.take_new(u64::MAX, &mut fresh);
+    check(fresh.iter().any(|f| f.0 == 20) && images.take_named().0.is_empty(), "it is filled with the next submission's fresh images");
     println!("{failures} failure(s)");
     std::process::exit(i32::from(failures != 0));
 }

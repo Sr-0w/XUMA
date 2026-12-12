@@ -98,6 +98,11 @@ pub struct ImageStats {
     pub own_depth: (u64, u64),
     pub own_large: (u64, u64),
     pub unviewed: (u64, u64),
+    /// Textures declared and not made (nothing named them yet), those made when first named,
+    /// and those whose making then failed.
+    pub declared_waiting: u64,
+    pub made_when_named: u64,
+    pub named_failed: u64,
 }
 
 struct Gone {
@@ -202,6 +207,13 @@ pub struct Images {
     /// of title memory their fills will stage.
     fresh: Vec<u64>,
     fresh_bytes: u64,
+    /// Textures the title created that nothing named yet: their description, kept to make the
+    /// image when a view or a copy first names it (`declare`, `ensure`).
+    waiting: HashMap<u64, (TextureInfo, u32), BuildHasherDefault<Fx>>,
+    /// Made when named since the owner last asked (`take_named`), and the errors of those that
+    /// could not be made.
+    named: Vec<u64>,
+    named_errors: Vec<String>,
     /// The device refused an allocation: no new one is asked of it for this many completions
     /// yet, or until memory went back to it (a refused `vkAllocateMemory` is slow, and a load
     /// burst asked thousands in a row: xr58, 7,592 images refused, 17.9 s in image making).
@@ -264,6 +276,56 @@ impl Images {
     /// The renderer's timeline (the values `gone` is called with are its).
     pub fn set_timeline(&mut self, timeline: vk::Semaphore) {
         self.timeline = timeline;
+    }
+
+    /// The title created texture `id` (`info`, from level `base`): its image is made when
+    /// something first names it (a view, a copy), not now. The title creates resource objects
+    /// over its whole streaming pool; made and filled at creation, the textures nothing ever
+    /// named held most of the card (xr58: 10.6 GB of copies with 229 MB of placed textures).
+    /// The old renderer made a texture when a slot or a copy named it (`ensure_image_or`).
+    pub fn declare(&mut self, id: u64, info: TextureInfo, base: u32) {
+        if let Some(old) = self.by_id.remove(&id) {
+            // The id was made again without a GONE between: the old image goes after the GPU.
+            census(&mut self.stats, &old, false);
+            if old.fresh {
+                self.fresh_bytes = self.fresh_bytes.saturating_sub(old.info.contents_bytes);
+            }
+            self.retiring.push(0, Gone { image: old.image, mem: old.mem, views: old.views.into_iter().map(|v| v.1).collect() });
+        }
+        self.waiting.insert(id, (info, base));
+        self.stats.declared_waiting = self.waiting.len() as u64;
+    }
+
+    /// Texture `id` is named: its image made now if it was only declared. True when the image
+    /// exists. The owner takes the ids made here (`take_named`) before its next submission.
+    pub fn ensure(&mut self, g: &Gpu, id: u64) -> bool {
+        if self.by_id.contains_key(&id) {
+            return true;
+        }
+        let Some((info, base)) = self.waiting.remove(&id) else { return false };
+        self.stats.declared_waiting = self.waiting.len() as u64;
+        match self.make_from(g, id, info, base) {
+            Ok(()) => {
+                self.stats.made_when_named += 1;
+                self.named.push(id);
+                true
+            }
+            Err(e) => {
+                self.stats.named_failed += 1;
+                self.named_errors.push(e);
+                false
+            }
+        }
+    }
+
+    /// Whether texture `id` is declared and not made.
+    pub fn waits(&self, id: u64) -> bool {
+        self.waiting.contains_key(&id)
+    }
+
+    /// The textures made when named since the last call, and the errors of those that failed.
+    pub fn take_named(&mut self) -> (Vec<u64>, Vec<String>) {
+        (std::mem::take(&mut self.named), std::mem::take(&mut self.named_errors))
     }
 
     /// At the card's limit: `bytes` of memory type `ty` are about to be allocated and the budget
@@ -524,6 +586,10 @@ impl Images {
     /// The view of image `id` that view words `d` describe (`srv`: a shader resource view, else an
     /// unordered access view; `None`: the resource's own format and whole range), made once.
     pub fn view(&mut self, g: &Gpu, id: u64, srv: bool, d: Option<&[u32; 10]>) -> Option<vk::ImageView> {
+        // A view names the texture: made now if it was only declared.
+        if !self.ensure(g, id) {
+            return None;
+        }
         let img = self.by_id.get_mut(&id)?;
         let Some(key) = view_key(img, srv, d, &mut self.stats) else {
             self.stats.refused_view += 1;
@@ -552,6 +618,9 @@ impl Images {
 
     /// The title let image `id` go; work up to timeline value `last_use` may still read it.
     pub fn gone(&mut self, id: u64, last_use: u64) {
+        if self.waiting.remove(&id).is_some() {
+            self.stats.declared_waiting = self.waiting.len() as u64;
+        }
         if let Some(img) = self.by_id.remove(&id) {
             census(&mut self.stats, &img, false);
             if img.fresh {
