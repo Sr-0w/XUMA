@@ -163,6 +163,8 @@ impl Renderer {
         let mut state: std::collections::BTreeMap<&'static str, String> = Default::default();
         // The root constants the title set last, by root slot.
         let mut constants: std::collections::BTreeMap<u32, String> = Default::default();
+        // The root views (by address) the title set last, by root slot, with their first bytes.
+        let mut roots: std::collections::BTreeMap<u32, u64> = Default::default();
         for c in &list.calls {
             let Ok(rec) = decode::decode_call(c.entry, list_id, list.args(c)) else { continue };
             match rec.call {
@@ -184,6 +186,9 @@ impl Renderer {
                     let w: Vec<String> = values.chunks_exact(4).take(16).map(|b| format!("{:#x}", u32::from_le_bytes([b[0], b[1], b[2], b[3]]))).collect();
                     constants.insert(slot, format!("+{offset} [{}]", w.join(" ")));
                 }
+                Call::GraphicsView { slot, address } => {
+                    roots.insert(slot, address);
+                }
                 Call::GraphicsConstant { slot, value, offset } => {
                     constants.insert(slot, format!("+{offset} [{value:#x}]"));
                 }
@@ -191,7 +196,7 @@ impl Renderer {
                     tables.insert(slot, handle);
                 }
                 Call::SetPipeline(p) => pipeline = p,
-                ref d @ (Call::Draw { .. } | Call::DrawIndexed { .. } | Call::ExecuteIndirect { .. }) => {
+                ref d @ (Call::Draw { .. } | Call::DrawIndexed { .. } | Call::ExecuteIndirect { .. } | Call::DispatchMesh { .. } | Call::DispatchMeshX { .. }) => {
                     let what = format!("{d:?}");
                     draw += 1;
                     let mut parts = Vec::new();
@@ -225,7 +230,7 @@ impl Renderer {
                     }
                     if lines.len() < MAX_LINES {
                         let shaders: Vec<String> = self.sources.get(&pipeline).map(|s| s.shaders.iter().map(|(st, h)| format!("{st}:{h}")).collect()).unwrap_or_default();
-                        let fixed: Vec<String> = state.iter().map(|(k, v)| format!("{k} {v}")).chain(constants.iter().map(|(k, v)| format!("rc{k} {v}"))).chain(buffers.iter().map(|(k, v)| format!("vb{k} {v}"))).collect();
+                        let fixed: Vec<String> = state.iter().map(|(k, v)| format!("{k} {v}")).chain(constants.iter().map(|(k, v)| format!("rc{k} {v}"))).chain(roots.iter().map(|(k, &a)| format!("rv{k} {}", floats(a, 32)))).chain(buffers.iter().map(|(k, v)| format!("vb{k} {v}"))).collect();
                         lines.push(format!("list {list_id:#x} draw {draw} pipeline {pipeline:#x} {}: {} | {what} {}", shaders.join(" "), parts.join(" "), fixed.join(" ")));
                     }
                 }
@@ -446,7 +451,8 @@ impl Renderer {
             return format!("placed at {address:#x} ({w0:#x} {w1:#x} {found}, view {desc}) {}", self.texture_trace_name(id));
         }
         match self.table.resolve_ref([VIEW_TAG, w0, w1]) {
-            ResolvedRef::Placed { resource, .. } if resource[0] == crate::desc::DIM_BUFFER => "placed buffer".to_owned(),
+            // Its address, shape words and first bytes as floats (a structured buffer's first rows).
+            ResolvedRef::Placed { resource, rest, address, .. } if resource[0] == crate::desc::DIM_BUFFER => format!("placed buffer {:x?} {}", &rest[..6], floats(address, 12)),
             ResolvedRef::Placed { .. } => format!("placed MISSING ({w0:#x} {w1:#x})"),
             _ => format!("placed BAD SHAPE ({w0:#x} {w1:#x})"),
         }
