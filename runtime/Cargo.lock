@@ -1352,6 +1352,7 @@ dependencies = [
  "vicrec",
  "windows-sys",
  "xuma-debug",
+ "xuma-liveproto",
  "xuma-translate",
  "xuma-vkshader",
 ]
