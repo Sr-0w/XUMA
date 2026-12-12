@@ -99,19 +99,29 @@ torn geometry) means the palette's bytes hold rest-pose matrices when the mesh r
 |---|---|---|---|---|---|---|---|
 | 5.1 | A table's descriptor at a fixed place: slot, record read, placed probes, view decode made again in every block that used it | ISA `9c21ed0b`: the bone palette's descriptor load (`s_load_dwordx4 s[8:11], s[16:17], 0x80`) sits after the program's first `s_cbranch_execz`, next to its use: the console compiler places descriptor loads in the branches and loops that use them | made once in the entry block (`fixed_table_load`: a root table, fixed offset, base a user word), merged by value numbering; the records are stable for the command (C9.4) | SPIR-V bytes: compute -27.0%, pixel -29.0%, mesh -23.2%; instructions -26.7 / -28.1 / -23.0% (table in the commit) | complete (fixed) | 5ff8c2f | `a_fixed_table_descriptor_is_looked_up_in_the_entry_block` (4 late reads before, 0 after) |
 | 5.1b | A constant-buffer record's decode (kind, size, high address word) per use | as 5.1 | with its record, in the entry block | CS -0.2% bytes, PS and MS under 0.1% | complete (fixed) | 3aa1fd6 | 5.1's test; `direct_constants_named_whole_*` (GPU, passed) |
+| 5.4 | C9.5 writer sets for the memory audit's M9 | - | meta `stores` {roots, tables, address} from each store's descriptor source; the old mask moved to `store_kinds` | 243-container cohort: 122 CS and 2 PS store through bounded table ranges, none through roots or computed addresses | complete | 9135e19 | `store_sets_name_the_tables_roots_and_addresses_stored_through` |
 | 5.2 | The placed-table lookup itself | render-core.md 2026-12-11: placed and constant records stay self-describing (the title copies records as bytes; an entry could not be freed safely) | kept: a lookup per distinct descriptor per invocation | - | complete (by decision) | - | `two_texel_reads_of_one_descriptor_share_the_placed_lookup` |
 | 5.3 | Dual-source Index 1 move | 1.2 above: the console exports MRT1 as source 1 | a per-pipeline rewrite of six words of decoration, made once at pipeline creation, no shader instruction | 0 | complete | c40d43c | 1.2 |
 
 ## 6. Conformance exceptions (lead: defects, not baselines)
 
 From the last full GPU conformance (translator-opt, `XUMA_SHADER_HOSTS=d3d12,vulkan`): 86 pass,
-10 exceptions.
+10 exceptions. Now:
 
-| # | Case | Cause | Status | Plan |
-|---|---|---|---|---|
-| 6.1 | `mem/structured and typed loads`, `mem/size of typed and structured buffers` | the Vulkan path (production) is equal; the D3D12 test host's structured view disagrees (0x410 against 0x4010 at the structured slots) | incomplete (test host) | fix the D3D12 host's structured view in `emit/host.rs` |
-| 6.2 | `wave/prefix products` | translator refusal: a step of the whole-wave section (the product prefix's lane network) that the simulation does not follow | incomplete | extend the whole-wave section simulation from the case's ISA |
-| 6.3 | `rt/*` (7) | the ray-query lifter does not recognise the console compiler's traversal loop of these cases: instance mask in the instance-node block (5), TMin in the triangle block (1), the node read as two x4 loads (1), the top-level base without a definition (1). Same lifter as the title's (376 of 407 loops lifted); an unlifted loop walks structures nobody writes with the title's builder off (rule 32 in hwrt.rs) | incomplete | read each case's ISA for where mask, TMin and base come from, extend `rayquery.rs`, one regression per cause, then the title's 31 unlifted loops |
+| # | Case | Console reference and cause | Fix | Status | Test |
+|---|---|---|---|---|---|
+| 6.1 | `mem/structured and typed loads`, `mem/size of typed and structured buffers` | the translation's contract views a structured buffer raw (bytes, divided by the stride for a count), as the renderer and the Vulkan host make it; the D3D12 test host made a true structured view, so the count was divided twice (4 records of 16 bytes instead of 64) | the D3D12 test host makes the raw view | complete (GPU check pending) | the two conformance cases (no longer known) |
+| 6.2 | `wave/prefix products` | ISA of the case: the product prefix narrows EXEC per step and moves lanes with `row_shr:n fi:1` DPP, `v_permlanex16`, `v_permlane16` (selectors in SGPRs), `v_writelane`. The simulation gave up on DPP under a partial EXEC and knew neither permlane16 nor writelane | RDNA2 rules for an inactive source lane (fetch-inactive reads it; else out of row: 0 with bound_ctrl, no write without), permlane16, writelane | complete (values: GPU check pending) | corpus 96/96 (`the_corpus_translates` fails on any refusal) |
+| 6.3a | `rt/closest hit, opaque`, `two queries`, `a query in a branch` | ISA: the instance mask test written straight into EXEC (`v_cmpx_lt_u32 exec, 0x00ffffff, dw0`); TMin a literal (`v_cmp_gt_f32 0.001, t`) | lifter recognises both | complete, proven | rt conformance |
+| 6.3b | `rt/culling and a mask from a constant` | ISA: `v_cmp_gt_f32 s6, t`, TMin a root constant | TMin::Value for `tmin > t` | complete, proven | rt conformance |
+| 6.3c | `rt/committed attributes` | console traversal header: instance node world-to-object packed at 64 (`XdxrMatrix_UnpackInstanceWorldToObject`), CompressionParams at 120, `GetWorldToObjectMatrix`; ISA: any width of load inside the matrices, the bounds read under the translated flag (`v_cmpx_eq_u32 exec, 1, (cp >> 30) & 1`) | matrices word by word from the host query; CompressionParams "not transformed" (0x007F7F7F); the bounds loads proven never to run | complete, proven | rt conformance |
+| 6.3d | `rt/shadow ray` | ISA: a second `global_load_dwordx4` at `inst_offset:92` beside the leaf fetch at the node address | leaf fetch = the load at the node address | complete, proven | rt conformance |
+| 6.3e | `rt/candidates accepted by the shader` | the walk resumes across `Proceed()`: its state enters as a join of the first and the resumed state, so the TLAS base is not one loop-invariant value | open: the lifter must follow the resumed state | open | - |
+
+The title's own lifts: the current store lifts all 397 traversal loops it finds (pragmatic mode),
+but 235 query sites still rest on at least one unproven substitution (`XUMA_HW_RT_WHY`). Proving
+them is the lifter's proof engine (live-out values the program observes, dropped loads that are
+read, lane-mask joins the callback reads). Not done in this audit.
 
 ## Routed to other domains
 
