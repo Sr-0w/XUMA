@@ -7,7 +7,10 @@
 //!                       each memory kind, and the cost of binds and of reads across a boundary.
 //! `umem-proto current`  today's model (a section view imported as host memory, sparse-bound into a
 //!                       16 GiB window, and into a 2 GiB one), to file its validation messages.
-//! `umem-proto all`      both.
+//! `umem-proto cost`     sparse bind cost of one 16 GiB window (today's size, beyond maxBufferSize:
+//!                       measurement only) against one 2 GiB window, empty and with title-like
+//!                       background ranges already bound.
+//! `umem-proto all`      all three.
 //!
 //! Each property prints PASS/FAIL; validation messages are listed under the step that raised them.
 
@@ -43,6 +46,9 @@ fn main() {
     }
     if what == "current" || what == "all" {
         current(&ctx, &tools, &mut results);
+    }
+    if what == "cost" || what == "all" {
+        cost(&ctx, &mut results);
     }
     tools.destroy(&ctx);
     let ok = report(&results);
@@ -708,4 +714,68 @@ fn current(ctx: &Ctx, t: &Tools, results: &mut Vec<Outcome>) {
 #[cfg(not(windows))]
 fn current(_ctx: &Ctx, _t: &Tools, results: &mut Vec<Outcome>) {
     outcome(results, "C* current model", Err("SKIP Windows only".into()));
+}
+
+// =============================================================================================
+// Bind cost by window size: the same binds into a 16 GiB window (today) and a 2 GiB one.
+
+fn cost(ctx: &Ctx, results: &mut Vec<Outcome>) {
+    println!();
+    println!("== COST: sparse bind cost by window size (VRAM pages, Vulkan-allocated)");
+    let page = 64 * KIB;
+    let fl = vk::BufferCreateFlags::SPARSE_BINDING
+        | vk::BufferCreateFlags::SPARSE_RESIDENCY
+        | vk::BufferCreateFlags::DEVICE_ADDRESS_CAPTURE_REPLAY
+        | if ctx.aliased { vk::BufferCreateFlags::SPARSE_ALIASED } else { vk::BufferCreateFlags::empty() };
+    let vram = |bits: u32| ctx.mem_type(bits, vk::MemoryPropertyFlags::DEVICE_LOCAL, vk::MemoryPropertyFlags::HOST_VISIBLE);
+    // 4096 timed pages (every other page of the first 512 MiB) and 16384 background pages
+    // (every other page of the next 2 GiB of a 16 GiB window; of the 2 GiB window's second half).
+    let timed = 4096u64;
+    let background = 16384u64;
+    let mut lines = Vec::new();
+    for (label, wsize, base) in [("16 GiB window (today, size beyond maxBufferSize)", 16 * GIB, BIAS + 0x380_0000_0000), ("2 GiB window", 2 * GIB, BIAS + 0x3c0_0000_0000)] {
+        let name = format!("K1 bind cost, {label}");
+        step(&name);
+        let r = (|| -> Result<String, String> {
+            let mut cap = vk::BufferOpaqueCaptureAddressCreateInfo::default().opaque_capture_address(base);
+            let win = unsafe { ctx.device.create_buffer(&vk::BufferCreateInfo::default().size(wsize).usage(title_usage()).flags(fl).push_next(&mut cap), None) }
+                .map_err(|e| format!("window: {e}"))?;
+            let req = unsafe { ctx.device.get_buffer_memory_requirements(win) };
+            let ty = vram(req.memory_type_bits).ok_or("no VRAM type")?;
+            let mem = ctx.alloc((timed + background) * page, ty, true)?;
+            let bg_base = if wsize > 2 * GIB { 512 * MIB } else { GIB };
+            let timed_binds: Vec<_> = (0..timed).map(|i| (win, sparse_bind(2 * i * page, page, mem, i * page))).collect();
+            let timed_unbinds: Vec<_> = (0..timed).map(|i| (win, sparse_bind(2 * i * page, page, vk::DeviceMemory::null(), 0))).collect();
+            let bg: Vec<_> = (0..background).map(|i| (win, sparse_bind(bg_base + 2 * i * page, page, mem, (timed + i) * page))).collect();
+            let time = |b: &[(vk::Buffer, vk::SparseMemoryBind)]| -> Result<f64, String> {
+                let s = Instant::now();
+                ctx.bind(b)?;
+                Ok(s.elapsed().as_secs_f64() * 1e3)
+            };
+            let mut best = [f64::MAX; 4];
+            for _ in 0..3 {
+                best[0] = best[0].min(time(&timed_binds)?);
+                best[1] = best[1].min(time(&timed_unbinds)?);
+            }
+            ctx.bind(&bg)?;
+            for _ in 0..3 {
+                best[2] = best[2].min(time(&timed_binds)?);
+                best[3] = best[3].min(time(&timed_unbinds)?);
+            }
+            let bg_un: Vec<_> = bg.iter().map(|(b, m)| (*b, sparse_bind(m.resource_offset, m.size, vk::DeviceMemory::null(), 0))).collect();
+            ctx.bind(&bg_un)?;
+            unsafe {
+                ctx.device.free_memory(mem, None);
+                ctx.device.destroy_buffer(win, None);
+            }
+            Ok(format!(
+                "{timed} single-page binds: empty window bind {:.2} ms / unbind {:.2} ms; with {background} ranges bound: bind {:.2} ms / unbind {:.2} ms (best of 3, bind+wait)",
+                best[0], best[1], best[2], best[3]
+            ))
+        })();
+        if let Ok(d) = &r {
+            lines.push(format!("{label}: {d}"));
+        }
+        outcome(results, &name, r);
+    }
 }
