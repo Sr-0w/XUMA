@@ -258,6 +258,19 @@ are shared by content. Counted (`pipelines_destroyed`). *Test.* None at unit lev
    harness would cover them and Open 1. Their counters (`remade`, `attachments`,
    `pipelines_destroyed`) make them visible in runs.
 
+## Validation (2026-12-12)
+
+* `cargo test --release -p xuma-render --lib`: 122 pass (on main 756150f). `--test no_alloc`: 2 pass.
+  `cargo test --release -p umem --lib`: 110 pass.
+* On the device, the title not running: `xr-image-probe` 18 checks (7 new: the slot a view
+  shows, the two steps of an image a slot still shows, the single step of one no slot shows,
+  attachment views), `xr-heap-probe` 10, `xr-fill-probe` 9, `xr-writeback-probe` 9: no failure.
+* The old book (8e32454's `by_view`) under the new test's writes, run alone: 100,000 slots kept
+  for 8 shown; the new one keeps at most 32.
+* Not run: the title (the counters `remade`, `stale_inline`, `stale_descriptors`,
+  `inline_nulled`, `attachments` and `pipelines_destroyed` are to be read in the next run),
+  `xr-rt-probe` (ray tracing was read, not changed), the validation layer.
+
 ## Can any of this explain the device loss of xr66 to xr73?
 
 Not proven, and on the evidence unlikely for D2 to D8:
