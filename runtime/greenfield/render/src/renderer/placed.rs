@@ -53,6 +53,8 @@ pub(super) struct Placed {
     /// inline arena. Records naming the same view share its slot.
     views: std::collections::HashMap<(u64, [u32; 10], bool), [u32; 3]>,
     next_view: u64,
+    /// Image limit waits and overruns already seen by the pressure check.
+    limit_hits_seen: u64,
     /// Start address -> the placed textures starting there (overlap queries).
     starts: std::collections::BTreeMap<u64, Vec<u64>>,
     /// Record (w0, w1) -> its texture id.
@@ -375,6 +377,8 @@ const ROOM_LOW: i64 = 1 << 30;
 const ROOM_TARGET: i64 = 2 << 30;
 /// The longest placed texture (an overlap query looks this far below an address).
 const LONGEST: u64 = 1 << 30;
+/// Presents between two pressure scans when no image met the limit.
+const PRESSURE_EVERY: u64 = 30;
 
 impl Renderer {
     /// The title wrote bytes placed texture `id` was made from: true when it ended (contested or
@@ -408,8 +412,16 @@ impl Renderer {
     pub(super) fn placed_pressure(&mut self) {
         // VRAM room (umem's budget): the textures idle the longest end, by their bytes, until the
         // room they free reaches the target (memory comes back once the GPU passed them).
+        // At most once every [`PRESSURE_EVERY`] Presents (the scan is over every placed texture),
+        // or at once when an image just met the card's limit (Images::make_room).
+        let limit_hits = self.images.stats.limit_waits + self.images.stats.limit_overruns;
+        let at_limit = limit_hits > self.placed.limit_hits_seen;
+        self.placed.limit_hits_seen = limit_hits;
+        if !at_limit && self.presents % PRESSURE_EVERY != 0 {
+            return;
+        }
         let room = umem::budget::for_device(self.g.dev.handle()).map_or(i64::MAX, |a| a.room(umem::Kind::Vram));
-        if room < ROOM_LOW {
+        if room < ROOM_LOW || at_limit {
             let now = self.presents;
             let mut idle: Vec<(u64, u64, u64)> = self.placed.by_id.iter().filter(|(_, t)| now.saturating_sub(t.4) >= IDLE_WRITTEN).map(|(&id, t)| (t.4, id, t.1 - t.0)).collect();
             idle.sort_unstable();
