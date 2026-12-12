@@ -1683,3 +1683,57 @@ impl Memory {
         );
     }
 }
+
+/// The device extensions the last device was created with (create.rs).
+static ENABLED_EXTENSIONS: std::sync::Mutex<Vec<std::ffi::CString>> = std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn set_enabled_extensions(exts: &[*const std::ffi::c_char]) {
+    // SAFETY: every name is a NUL-terminated static string (ash's names and ours).
+    let names = exts.iter().map(|&p| unsafe { std::ffi::CStr::from_ptr(p) }.to_owned()).collect();
+    *ENABLED_EXTENSIONS.lock().unwrap_or_else(|e| e.into_inner()) = names;
+}
+
+/// Whether the device was created with extension `name` (its features on where the device has
+/// them: every queried feature stays on, create.rs).
+pub fn extension_enabled(name: &std::ffi::CStr) -> bool {
+    ENABLED_EXTENSIONS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|e| e.as_c_str() == name)
+}
+
+/// VK_KHR_compute_shader_derivatives (not in ash 0.38).
+pub const COMPUTE_SHADER_DERIVATIVES: &std::ffi::CStr = c"VK_KHR_compute_shader_derivatives";
+
+/// `VkPhysicalDeviceComputeShaderDerivativesPropertiesKHR` (not in ash 0.38).
+#[repr(C)]
+struct ComputeShaderDerivativesProperties {
+    s_type: vk::StructureType,
+    p_next: *mut std::ffi::c_void,
+    mesh_and_task_shader_derivatives: vk::Bool32,
+}
+
+/// `VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_PROPERTIES_KHR`.
+const COMPUTE_SHADER_DERIVATIVES_PROPERTIES: i32 = 1_000_511_000;
+
+/// Whether `pdev` offers VK_KHR_compute_shader_derivatives with the linear group
+/// (`computeDerivativeGroupLinear`) in mesh and task programs (`meshAndTaskShaderDerivatives`).
+pub(crate) fn derivatives_offered(instance: &ash::Instance, pdev: vk::PhysicalDevice) -> bool {
+    // SAFETY: queries of a live physical device; every chained structure lives across its call.
+    unsafe {
+        let offered = instance
+            .enumerate_device_extension_properties(pdev)
+            .is_ok_and(|v| v.iter().any(|e| e.extension_name_as_c_str() == Ok(COMPUTE_SHADER_DERIVATIVES)));
+        if !offered {
+            return false;
+        }
+        let mut f = vk::PhysicalDeviceComputeShaderDerivativesFeaturesNV::default();
+        instance.get_physical_device_features2(pdev, &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut f));
+        let mut props = ComputeShaderDerivativesProperties {
+            s_type: vk::StructureType::from_raw(COMPUTE_SHADER_DERIVATIVES_PROPERTIES),
+            p_next: std::ptr::null_mut(),
+            mesh_and_task_shader_derivatives: vk::FALSE,
+        };
+        let mut p2 = vk::PhysicalDeviceProperties2::default();
+        p2.p_next = (&mut props as *mut ComputeShaderDerivativesProperties).cast();
+        instance.get_physical_device_properties2(pdev, &mut p2);
+        f.compute_derivative_group_linear == vk::TRUE && props.mesh_and_task_shader_derivatives == vk::TRUE
+    }
+}
