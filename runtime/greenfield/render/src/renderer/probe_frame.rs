@@ -13,13 +13,17 @@ use crate::gpu::{Buffer, Place};
 use crate::probe::{ProbeCfg, ProbeSite, WriteRec, Wrote};
 use frame::decode::Call;
 
-/// The readback buffer of one probe frame (a frame's draws times its targets and points).
-const BYTES: u64 = 256 << 20;
 
 #[derive(Default)]
 pub(super) struct ProbeFrame {
-    /// A request read at a Present, armed at the next one.
-    asked: Option<Vec<(f32, f32, u32)>>,
+    /// Requests read at Presents, each armed in turn once the probe before it ended (`AskQueue`).
+    asked: crate::probe::AskQueue<Vec<(f32, f32, u32)>>,
+    /// The readback, kept between probes (made once: a 256 MiB allocation under memory pressure
+    /// failed at the later asks, xr94).
+    kept: Option<Buffer>,
+    /// A probe's objects the GPU may still use (its wait timed out): released once the timeline
+    /// passes the value.
+    later: Vec<(u64, Buffer, [vk::QueryPool; 2])>,
     /// The frame being probed: its request and buffer, the squares, the last submission's value.
     on: Option<(Arc<ProbeCfg>, Buffer, Vec<ProbeSite>, u64, u64)>,
     /// What the frame's draws read (diag.rs `trace_draws`), by Execute.
@@ -120,8 +124,9 @@ impl Renderer {
             return format!("{line}: no points (probe x y [win]; x y [win] ...)");
         }
         let n = points.len();
-        self.pixprobe.asked = Some(points);
-        format!("{line}: {n} points, the next frame is probed (invasive: every draw ends its pass)")
+        self.pixprobe.asked.push(points);
+        let ahead = self.pixprobe.asked.len() - 1 + usize::from(self.pixprobe.active());
+        format!("{line}: {n} points, queued behind {ahead} (each probes one frame; invasive: every draw ends its pass)")
     }
 
     /// The inputs of a list's draws, kept for the probed frame's file.
@@ -157,6 +162,25 @@ impl Renderer {
                 s
             }));
             p.3 = value;
+        }
+    }
+
+    /// A probe's objects set aside under a GPU wait that timed out, released once the timeline
+    /// passed their frame.
+    fn probe_release_later(&mut self) {
+        if self.pixprobe.later.is_empty() {
+            return;
+        }
+        // SAFETY: a timeline query on a live semaphore.
+        let done = unsafe { self.g.dev.get_semaphore_counter_value(self.timeline) }.unwrap_or(0);
+        let (now, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pixprobe.later).into_iter().partition(|l| l.0 <= done);
+        self.pixprobe.later = keep;
+        for (_, buf, pools) in now {
+            self.g.destroy(buf);
+            for p in pools {
+                // SAFETY: the timeline passed every submission that used it.
+                unsafe { self.g.dev.destroy_query_pool(p, None) };
+            }
         }
     }
 
@@ -277,11 +301,17 @@ impl Renderer {
                 text.push('\n');
             }
             text.push_str(&format!("end: {} squares\n", sites.len()));
-            self.g.destroy(buf);
-            // SAFETY: the pools' queries were in submissions waited for above.
-            unsafe {
-                self.g.dev.destroy_query_pool(cfg.queries, None);
-                self.g.dev.destroy_query_pool(cfg.mesh_queries, None);
+            if waited {
+                // Kept for the next probe.
+                self.pixprobe.kept = Some(buf);
+                // SAFETY: the pools' queries were in submissions waited for above.
+                unsafe {
+                    self.g.dev.destroy_query_pool(cfg.queries, None);
+                    self.g.dev.destroy_query_pool(cfg.mesh_queries, None);
+                }
+            } else {
+                // The GPU may still write them: released once it passed the frame (never under it).
+                self.pixprobe.later.push((value, buf, [cfg.queries, cfg.mesh_queries]));
             }
             if let Some(c) = self.control.as_ref() {
                 let path = c.dir().join(format!("probe-{present}.txt"));
@@ -289,8 +319,43 @@ impl Renderer {
                 c.log(&format!("probe frame of present {present} written to {} ({ok})", path.display()));
             }
         }
-        let Some(points) = self.pixprobe.asked.take() else { return };
-        match self.g.buffer(umem::budget::Account::Other("xuma probe"), BYTES, vk::BufferUsageFlags::TRANSFER_DST, Place::Host) {
+        self.probe_release_later();
+        if self.pixprobe.on.is_some() || self.pixprobe.asked.is_empty() {
+            return;
+        }
+        // The readback: the one kept, else made, smaller when a size is refused.
+        let mut refused = String::new();
+        if self.pixprobe.kept.is_none() {
+            for size in crate::probe::READBACK_SIZES {
+                match self.g.buffer(umem::budget::Account::Other("xuma probe"), size, vk::BufferUsageFlags::TRANSFER_DST, Place::Host) {
+                    Ok(b) => {
+                        self.pixprobe.kept = Some(b);
+                        break;
+                    }
+                    Err(e) => refused = e,
+                }
+            }
+        }
+        let ready = self.pixprobe.kept.is_some();
+        let points = match self.pixprobe.asked.attempt(ready) {
+            crate::probe::Attempt::Armed(p) => p,
+            crate::probe::Attempt::Empty => return,
+            crate::probe::Attempt::Later(tries) => {
+                if tries == 1 {
+                    if let Some(c) = self.control.as_ref() {
+                        c.log(&format!("probe: no readback buffer now ({refused}); tried again at each Present"));
+                    }
+                }
+                return;
+            }
+            crate::probe::Attempt::Dropped(_, tries) => {
+                if let Some(c) = self.control.as_ref() {
+                    c.log(&format!("probe: given up after {tries} Presents without a readback buffer ({refused})"));
+                }
+                return;
+            }
+        };
+        match self.pixprobe.kept.take().ok_or_else(|| "no readback".to_owned()) {
             Ok(buf) => {
                 let pool = |flags| {
                     // SAFETY: object creation on a live device.

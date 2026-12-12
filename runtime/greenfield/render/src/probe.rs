@@ -205,6 +205,68 @@ impl ProbeCfg {
     }
 }
 
+/// Probe asks waiting their turn: each is armed at a Present once the probe before it ended and
+/// its readback is there; one that cannot be armed for [`ASK_TRIES`] Presents is given up, with
+/// its reason logged. Every ask ends in a file or a logged reason.
+pub struct AskQueue<T> {
+    q: std::collections::VecDeque<(T, u32)>,
+}
+
+/// Presents an ask waits for its readback before it is given up.
+pub const ASK_TRIES: u32 = 600;
+
+/// What became of the front ask at a Present.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Attempt<T> {
+    /// Nothing asked.
+    Empty,
+    /// Armed: this frame is probed.
+    Armed(T),
+    /// Not now (its readback was refused): tried again at the next Present; the tries so far.
+    Later(u32),
+    /// Given up after this many tries.
+    Dropped(T, u32),
+}
+
+impl<T> Default for AskQueue<T> {
+    fn default() -> Self {
+        AskQueue { q: Default::default() }
+    }
+}
+
+impl<T> AskQueue<T> {
+    pub fn push(&mut self, ask: T) {
+        self.q.push_back((ask, 0));
+    }
+
+    pub fn len(&self) -> usize {
+        self.q.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.q.is_empty()
+    }
+
+    /// The front ask at a Present with no probe running: armed when `ready` (its readback is
+    /// there), else tried again later, or given up after [`ASK_TRIES`].
+    pub fn attempt(&mut self, ready: bool) -> Attempt<T> {
+        let Some(front) = self.q.front_mut() else { return Attempt::Empty };
+        if ready {
+            return Attempt::Armed(self.q.pop_front().expect("a front").0);
+        }
+        front.1 += 1;
+        if front.1 >= ASK_TRIES {
+            let (ask, tries) = self.q.pop_front().expect("a front");
+            return Attempt::Dropped(ask, tries);
+        }
+        Attempt::Later(front.1)
+    }
+}
+
+/// Sizes the probe's readback is tried with, largest first (a frame's squares fill what there
+/// is; a smaller readback keeps the first ones).
+pub const READBACK_SIZES: [u64; 4] = [256 << 20, 128 << 20, 64 << 20, 32 << 20];
+
 /// One square copied after one draw.
 #[derive(Clone, Debug)]
 pub struct ProbeSite {
@@ -577,6 +639,25 @@ mod tests {
         let s = buffer_view_span(0x1000, 0x10000, false, &srv).unwrap();
         assert_eq!((s.len, s.past_resource), (0xf38, false));
         assert_eq!(buffer_view_range(0x1000, 0x10000, false, &srv), Some((0x1000, 0xf38)));
+    }
+
+    #[test]
+    fn asks_queue_and_each_ends_armed_or_given_up() {
+        let mut q = AskQueue::default();
+        assert_eq!(q.attempt(true), Attempt::<u32>::Empty);
+        q.push(1);
+        q.push(2);
+        assert_eq!(q.attempt(true), Attempt::Armed(1), "in order");
+        // The second's readback is refused: it waits, then is given up.
+        for k in 1..ASK_TRIES {
+            assert_eq!(q.attempt(false), Attempt::Later(k));
+        }
+        assert_eq!(q.attempt(false), Attempt::Dropped(2, ASK_TRIES));
+        assert!(q.is_empty());
+        // One refused, then ready: armed.
+        q.push(3);
+        assert_eq!(q.attempt(false), Attempt::Later(1));
+        assert_eq!(q.attempt(true), Attempt::Armed(3));
     }
 
     #[test]
