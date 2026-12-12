@@ -144,6 +144,8 @@ pub struct Tables {
     tables: u64,
     /// This Execute's RT records by (list position, RT call ordinal), planned by the front.
     rt: FxMap<(u32, u32), crate::rt::RtRecord>,
+    /// Colour twins of depth textures viewed for unordered access (twin.rs).
+    twins: FxMap<u64, crate::twin::Twin>,
 }
 
 pub struct Renderer {
@@ -338,6 +340,7 @@ impl Renderer {
             zero: zero.addr,
             tables: heap.tables.addr,
             rt: FxMap::default(),
+            twins: FxMap::default(),
         };
         // Hardware RT: the top-level table at set 0 binding 7 (entry 0 the empty top level).
         let rt = crate::rt::Rt::new(&g, &heap)?;
@@ -1531,6 +1534,9 @@ impl Catalog for Tables {
     }
     fn rt_record(&self, list: u32, ordinal: u32) -> Option<&crate::rt::RtRecord> {
         self.rt.get(&(list, ordinal))
+    }
+    fn twin(&self, id: u64) -> Option<&crate::twin::Twin> {
+        self.twins.get(&id)
     }
 }
 

@@ -180,6 +180,7 @@ impl Renderer {
 
     /// Texture `id` went: the records that showed it leave the placed table.
     pub(super) fn written_gone(&mut self, id: u64) {
+        self.t.twins.remove(&id);
         self.back_gone(id);
         self.aliases.forget(id);
         self.alias_end(id);

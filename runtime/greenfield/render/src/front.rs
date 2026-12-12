@@ -121,6 +121,10 @@ pub trait Catalog: Sync {
     fn rt_record(&self, _list: u32, _ordinal: u32) -> Option<&crate::rt::RtRecord> {
         None
     }
+    /// The colour twins of a depth texture viewed for unordered access (twin.rs).
+    fn twin(&self, _id: u64) -> Option<&crate::twin::Twin> {
+        None
+    }
 }
 
 /// What a list left out, counted (rule 5): calls this build does not handle yet, and references
@@ -555,6 +559,7 @@ impl ListBuilder {
                 self.end_pass();
                 self.barrier(b);
                 self.writes.barriers(b);
+                crate::twin::at_barriers(&mut self.tape, cat, b);
                 if self.probe.is_some() {
                     const UNORDERED: u32 = 0x8;
                     let written: Vec<u64> = b.iter().filter_map(|b| match *b {
@@ -585,6 +590,7 @@ impl ListBuilder {
                     self.stats.barriers += 1;
                 }
                 self.writes.groups(groups);
+                crate::twin::at_groups(&mut self.tape, cat, groups);
                 if self.probe.is_some() {
                     // (The access bit of unordered access.)
                     const UNORDERED: u32 = 0x10;
