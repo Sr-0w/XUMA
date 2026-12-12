@@ -1,4 +1,4 @@
-//! Compiles the render core's compute shaders (shaders/*.comp) to SPIR-V in OUT_DIR; the code
+//! Compiles the render core's shaders (shaders/*.comp, *.vert) to SPIR-V in OUT_DIR; the code
 //! includes them (`include_bytes!(concat!(env!("OUT_DIR"), "/<name>.spv"))`). Needs glslc
 //! (shaderc), named by `GLSLC` or found on the path.
 use std::path::Path;
@@ -11,14 +11,16 @@ fn main() {
     println!("cargo:rerun-if-changed=shaders");
     for e in std::fs::read_dir("shaders").expect("shaders/").flatten() {
         let p = e.path();
-        if p.extension().is_none_or(|x| x != "comp") {
-            continue;
-        }
+        let stage = match p.extension().and_then(|x| x.to_str()) {
+            Some("comp") => "-fshader-stage=compute",
+            Some("vert") => "-fshader-stage=vertex",
+            _ => continue,
+        };
         println!("cargo:rerun-if-changed={}", p.display());
         let name = p.file_stem().and_then(|s| s.to_str()).expect("a shader name");
         let spv = Path::new(&out).join(format!("{name}.spv"));
         let o = Command::new(&glslc)
-            .args(["-O", "--target-env=vulkan1.3", "-fshader-stage=compute"])
+            .args(["-O", "--target-env=vulkan1.3", stage])
             .arg(&p)
             .arg("-o")
             .arg(&spv)

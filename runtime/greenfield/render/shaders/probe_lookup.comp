@@ -1,8 +1,8 @@
 #version 460
 // What a shader sees of placed texture records (xuma-debug, the probe frame): for each record, the
 // lookup in the placed table the translated shaders make (vkshader `placed_hash`, PLACED_PROBES),
-// the texture its descriptor shows (size, its middle texel) and that texture through the title's
-// first samplers. Run by renderer/probe_frame.rs on an idle GPU; the CPU's own reading of the same
+// the texture its descriptor shows (size, its middle texel), the middle of each of its first levels,
+// and that texture through the title's first samplers (their LOD range and bias are in the file). Run by renderer/probe_frame.rs on an idle GPU; the CPU's own reading of the same
 // table and images is beside it in the file.
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
@@ -11,8 +11,9 @@
 
 const uint SAMPLERS = 8u;
 // Words out per record: found (1 or 0), heap index, width, height, the texel (4 floats), then 4
-// floats a sampler.
-const uint OUT = 8u + 4u * SAMPLERS;
+// floats a sampler, then 4 floats a level.
+const uint LEVELS = 8u;
+const uint OUT = 8u + 4u * SAMPLERS + 4u * LEVELS;
 
 layout(local_size_x = 1) in;
 layout(set = 0, binding = 0) uniform texture2D views[];
@@ -59,5 +60,9 @@ void main() {
     put(o + 4u, texelFetch(views[nonuniformEXT(slot)], size / 2, 0));
     for (uint s = 0u; s < SAMPLERS; ++s) {
         put(o + 8u + 4u * s, textureLod(sampler2D(views[nonuniformEXT(slot)], samplers[nonuniformEXT(s)]), vec2(0.5), 0.0));
+    }
+    uint levels = uint(textureQueryLevels(views[nonuniformEXT(slot)]));
+    for (uint l = 0u; l < min(LEVELS, levels); ++l) {
+        put(o + 8u + 4u * (SAMPLERS + l), texelFetch(views[nonuniformEXT(slot)], textureSize(views[nonuniformEXT(slot)], int(l)) / 2, int(l)));
     }
 }

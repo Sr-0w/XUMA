@@ -137,6 +137,7 @@ impl Renderer {
             }
             if waited {
                 contents.extend(self.gpu_lookups(&records));
+                contents.extend(self.sampler_lines());
             }
             // The title's state of each graphics pipeline the draws name.
             let mut states: Vec<String> = Vec::new();

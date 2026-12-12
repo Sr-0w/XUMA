@@ -258,7 +258,8 @@ impl Renderer {
     pub(super) fn gpu_lookups(&self, records: &[(u32, u32)]) -> Vec<String> {
         const SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/probe_lookup.spv"));
         const SAMPLERS: usize = 8;
-        const OUT: usize = 8 + 4 * SAMPLERS;
+        const LEVELS: usize = 8;
+        const OUT: usize = 8 + 4 * (SAMPLERS + LEVELS);
         if records.is_empty() {
             return Vec::new();
         }
@@ -318,7 +319,32 @@ impl Renderer {
                     return format!("gpu ({:#x} {:#x}) NOT FOUND", r.0, r.1);
                 }
                 let sampled: Vec<String> = (0..SAMPLERS).map(|s| format!("s{s} ({})", four(&w[8 + 4 * s..12 + 4 * s]))).collect();
-                format!("gpu ({:#x} {:#x}) descriptor {} {}x{} middle ({}) {}", r.0, r.1, w[1], w[2], w[3], four(&w[4..8]), sampled.join(" "))
+                format!("gpu ({:#x} {:#x}) descriptor {} {}x{} middle ({}) {}", r.0, r.1, w[1], w[2], w[3], four(&w[4..8]), sampled.join(" ")) + &(0..LEVELS).map(|l| format!(" L{l} ({})", four(&w[8 + 4 * (SAMPLERS + l)..][..4]))).collect::<String>()
+            })
+            .collect()
+    }
+
+    /// The title's first samplers, as its heap holds them now.
+    pub(super) fn sampler_lines(&self) -> Vec<String> {
+        const FIRST: usize = 64;
+        let Some((start, count)) = self.sampler_heap else { return Vec::new() };
+        (0..count.min(FIRST))
+            .filter_map(|i| {
+                let mut b = [0u8; 12];
+                if !crate::selfread::read(start + 16 * i as u64, &mut b) {
+                    return None;
+                }
+                let w: Vec<u32> = b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                if w == [0; 3] {
+                    return None;
+                }
+                let d = match self.table.resolve_ref([w[0], w[1], w[2]]) {
+                    frame::views::ResolvedRef::Borrowed(View::Sampler(d)) => format!("{:?}", crate::sampler::SamplerDesc::from_d3d(d)),
+                    frame::views::ResolvedRef::Borrowed(View::ConsoleSampler(c)) => format!("{:?} from {c:x?}", crate::sampler::SamplerDesc::from_console(c)),
+                    _ => "does not resolve".to_owned(),
+                };
+                let kept = if self.sampler_words.get(i).is_some_and(|k| k[..] == w[..]) { "" } else { " (THE HOST HOLDS ANOTHER)" };
+                Some(format!("sampler {i}{kept}: {d}"))
             })
             .collect()
     }
