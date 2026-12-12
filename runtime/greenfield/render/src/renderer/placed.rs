@@ -88,6 +88,8 @@ pub(super) struct PlacedStats {
     pub textures_ended: u64,
     /// Ends under pressure (idle textures), and the pressure checks that found none to end.
     pub evicted: u64,
+    /// Placed textures ended because the same texture was made held from a lower level.
+    pub superseded_by_levels: u64,
     /// Ends on a write: contested (another placed texture over its bytes) or unnamed.
     pub ended_contested: u64,
     pub ended_unnamed: u64,
@@ -343,6 +345,15 @@ impl Renderer {
         self.placed.by_id.insert(id, (address, end, key, Vec::new(), self.presents, Vec::new()));
         self.placed.starts.entry(address).or_default().push(id);
         self.placed.stats.textures_made += 1;
+        // The same texture held from a higher level (fewer levels streamed when it was made): this
+        // one holds its levels too, so it ends now (its records are made again, over this one, when
+        // next named: `placed_view` looks for a base at or below the view's). Kept until idle
+        // under pressure, every streamed texture had a copy per level step it streamed through.
+        let older: Vec<u64> = (key.2 + 1..=MAX_BASE).filter_map(|b| self.placed.textures.get(&(key.0, key.1, b)).copied()).collect();
+        for o in older {
+            self.end_placed(o);
+            self.placed.stats.superseded_by_levels += 1;
+        }
         if xuma_debug::on(xuma_debug::Cat::Placed) {
             xuma_debug::record(xuma_debug::Cat::Placed, "texture made", id, address, end - address);
         }
@@ -377,6 +388,8 @@ impl Renderer {
     }
 }
 
+/// The highest base level a placed texture is held from (a 2^15 side).
+const MAX_BASE: u32 = 15;
 /// Presents without a record named after which a written placed texture ends.
 const IDLE_WRITTEN: u64 = 60;
 /// umem's VRAM room under which idle placed textures end, and the room they end up to.
