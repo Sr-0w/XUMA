@@ -704,7 +704,14 @@ impl Renderer {
                 self.placed_view(w0, w1);
                 self.counts.placed_us += t0.elapsed().as_micros() as u64;
             }
-            Call::Present { resources, .. } => self.scheduled(|s, r| s.present(r, this, resources)),
+            Call::Present { resources, planes, .. } => {
+                // The core shows the first plane's first resource. A present of more planes has
+                // more to show (an overlay plane): counted until it is composed (rule 32).
+                if planes > 1 {
+                    self.review.presents_more_planes += 1;
+                }
+                self.scheduled(|s, r| s.present(r, this, resources))
+            }
             // A GPU wait for a fence: met by a Signal already placed (or the fence's start or a
             // CPU signal), else the queue holds until it is.
             Call::Wait { fence, value } => self.scheduled(|s, r| s.wait(r, this, fence, value)),
@@ -1391,6 +1398,7 @@ impl Renderer {
             ("events_malformed", self.intake.stats.malformed),
             ("cpu_syncs_without_write_back", self.review.syncs_answered),
             ("cpu_syncs_malformed", self.review.syncs_malformed),
+            ("presents_with_planes_not_shown", self.review.presents_more_planes),
             ("sampler_slots_unresolved_now", self.review.samplers_unresolved_now()),
             ("samplers_failed", self.review.samplers_failed),
             ("sampler_heaps_beyond_the_one_mirrored", self.review.sampler_heaps_concurrent),

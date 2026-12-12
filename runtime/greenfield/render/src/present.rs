@@ -187,7 +187,7 @@ impl Presenter {
         let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
         let to_dst = vk::ImageMemoryBarrier2::default()
             .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-            .dst_stage_mask(vk::PipelineStageFlags2::BLIT)
+            .dst_stage_mask(vk::PipelineStageFlags2::BLIT | vk::PipelineStageFlags2::CLEAR)
             .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
             .old_layout(vk::ImageLayout::UNDEFINED)
             .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
@@ -206,15 +206,24 @@ impl Presenter {
             .new_layout(vk::ImageLayout::PRESENT_SRC_KHR)
             .image(dst)
             .subresource_range(range);
+        // The picture keeps its aspect ratio (present_fit.rs); the window around it is black.
+        let fit = crate::present_fit::letterbox(src_extent, extent);
+        let bars = fit.extent != extent;
         let blit = vk::ImageBlit {
             src_subresource: vk::ImageSubresourceLayers { aspect_mask: src_aspect, mip_level: 0, base_array_layer: 0, layer_count: 1 },
             src_offsets: [vk::Offset3D::default(), vk::Offset3D { x: src_extent.width as i32, y: src_extent.height as i32, z: 1 }],
             dst_subresource: vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 },
-            dst_offsets: [vk::Offset3D::default(), vk::Offset3D { x: extent.width as i32, y: extent.height as i32, z: 1 }],
+            dst_offsets: [vk::Offset3D { x: fit.offset.x, y: fit.offset.y, z: 0 }, vk::Offset3D { x: fit.offset.x + fit.extent.width as i32, y: fit.offset.y + fit.extent.height as i32, z: 1 }],
         };
         // SAFETY: recording into the caller's command buffer; both images are alive.
         unsafe {
             g.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&src_ready)).image_memory_barriers(std::slice::from_ref(&to_dst)));
+            if bars {
+                g.dev.cmd_clear_color_image(cb, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &vk::ClearColorValue { float32: [0.0, 0.0, 0.0, 1.0] }, &[range]);
+                // The blit writes after the clear (both transfers on the same image).
+                let after_clear = vk::MemoryBarrier2::default().src_stage_mask(vk::PipelineStageFlags2::CLEAR).src_access_mask(vk::AccessFlags2::TRANSFER_WRITE).dst_stage_mask(vk::PipelineStageFlags2::BLIT).dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE);
+                g.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&after_clear)));
+            }
             g.dev.cmd_blit_image(cb, src, vk::ImageLayout::GENERAL, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[blit], vk::Filter::LINEAR);
             g.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&to_present)));
         }

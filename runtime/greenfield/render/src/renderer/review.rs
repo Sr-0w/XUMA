@@ -21,6 +21,8 @@ pub(super) struct ReviewCounts {
     pub syncs_published: u64,
     /// Requests too short to carry a token: nobody can be answered.
     pub syncs_malformed: u64,
+    /// Presents of more than one plane: only the first plane is shown.
+    pub presents_more_planes: u64,
     /// Sampler heap slots whose record does not resolve to a sampler now (a bit per slot), the
     /// samplers that could not be made, and the first such error.
     sampler_unresolved: Vec<u64>,
