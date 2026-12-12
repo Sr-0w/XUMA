@@ -281,3 +281,24 @@ indices (or constant, null, skip). So:
 Proof before the default: `xr-target-probe` form `aliased listed` (a target sharing one allocation
 with an image of another format written before each round, taken from UNDEFINED) must time as
 `plain listed` (metadata kept with aliasing), then the census of runs on a gameplay run.
+
+## Session 5 (2026-12-12): VRAM back inside the budget
+
+* **M20 keyed by the ordered page list (a8d62a5).** xr90's `pool_not_run_why` [unaligned 0,
+  chunk 573, section 0, unknown 278, pool 2-8 runs 0, more 1]: targets are almost never on pool
+  pages; they lie over umem chunk pages (title allocations' own memory) or over pages the ledger
+  does not know when the target is made (pages the title maps afterwards, E3). The list key
+  covers every physical kind; identical lists share, partial overlaps keep their own memory,
+  counted (`pool.overlap`).
+* **M19 gauge (74e4166).** Sparse levels and mip tails were never added to `block_bytes_used`:
+  the "slack" read from xr85/xr90 is not known yet. The blocks now count every range.
+* **Census (26bb02d)** for the next run: `pool_kind`, `in_place_possible` (the card bytes binding
+  targets at the title's own device-local pages would save), `pool_not_keyed` with bytes.
+* **What the census decides:**
+  * `in_place_possible` large: targets bound in place on native VRAM title pages (`Memory::in_place`), with C9.2
+    conversions for every other consumer of those bytes and no write-back into the same page
+    (agreed split item 4);
+  * `pool_not_keyed[1]` large: GPU-written textures whose pages are unknown at creation made when
+    first named, at the position their pages are mapped (renderer.rs `texture_made` and
+    targets.rs attachments: commands domain, through the integrator);
+  * `block_fill` mostly low with `block_largest_free` small: placement by size class.
