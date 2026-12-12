@@ -190,9 +190,8 @@ impl EntryWriter<'_> {
             self.null(slot);
             return true;
         };
-        let element = access.element();
-        let off = r.first.saturating_mul(element);
-        let len = r.count.saturating_mul(element).min(size.saturating_sub(off));
+        // The view's own bytes, not cut at the resource's (desc::buffer_span).
+        let (off, len) = desc::buffer_span(r, &access, size);
         let at = base + off;
         match placement(at, self.align, &access, vkshader::emit::direct_desc()) {
             Placement::Descriptor => {}

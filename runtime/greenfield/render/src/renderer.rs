@@ -1595,9 +1595,7 @@ fn shape_row(shape: &frame::views::Shape) -> [u32; 4] {
     let words: &[u32; 10] = rest[..10].try_into().expect("a shape has 14 view words");
     let r = crate::desc::buffer(!*unordered, words);
     let Some(access) = crate::desc::Access::of(rest[0], &r) else { return [0; 4] };
-    let e = access.element();
-    let off = r.first.saturating_mul(e);
-    let len = r.count.saturating_mul(e).min(rsize.saturating_sub(off));
+    let (off, len) = crate::desc::buffer_span(&r, &access, rsize);
     [off as u32, (off >> 32) as u32, len.min(u64::from(u32::MAX & !3)) as u32, access.stride_word(rest[0])]
 }
 
