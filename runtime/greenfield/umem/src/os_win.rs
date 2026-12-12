@@ -1464,7 +1464,7 @@ mod tests {
             // Unview the middle 64 KiB of the 192 KiB view; prefix and suffix remain mapped!
             std::ptr::write_volatile(p1 as *mut u32, 0x1111_2222);
             std::ptr::write_volatile((p1 + 2 * WIN_GRAN as usize) as *mut u32, 0x3333_4444);
-            map_none(p1 + WIN_GRAN as usize, WIN_GRAN);
+            map_none(p1 + WIN_GRAN as usize, WIN_GRAN).expect("unview p1 + WIN_GRAN as usize, WIN_GRAN");
             assert_eq!(std::ptr::read_volatile(p1 as *const u32), 0x1111_2222);
             assert_eq!(
                 std::ptr::read_volatile((p1 + 2 * WIN_GRAN as usize) as *const u32),
@@ -1478,8 +1478,8 @@ mod tests {
             );
             assert_eq!(mbi.State, MEM_RESERVE);
 
-            map_none(p1, size);
-            map_none(p2, WIN_GRAN);
+            map_none(p1, size).expect("unview p1, size");
+            map_none(p2, WIN_GRAN).expect("unview p2, WIN_GRAN");
             let mut tr = tracker().lock().unwrap();
             tr.placeholders.remove(&p1);
             tr.placeholders.remove(&p2);
@@ -1558,8 +1558,8 @@ mod tests {
         unsafe {
             map_view(&h, 0, WIN_GRAN, a, Prot::ReadWrite).expect("map first");
             map_view(&h, 0, WIN_GRAN, b, Prot::ReadWrite).expect("map second");
-            map_none(a, WIN_GRAN);
-            map_none(b, WIN_GRAN);
+            map_none(a, WIN_GRAN).expect("unview a, WIN_GRAN");
+            map_none(b, WIN_GRAN).expect("unview b, WIN_GRAN");
             let mut tr = tracker().lock().unwrap();
             assert_eq!(tr.placeholders.get(&a).map(|p| (p.end, p.alloc_base)), Some((b, a)));
             assert_eq!(tr.placeholders.get(&b).map(|p| (p.end, p.alloc_base)), Some((b + WIN_GRAN as usize, b)));
@@ -1596,7 +1596,7 @@ mod tests {
             std::ptr::write_volatile(mid as *mut u32, 0x55AA_1234);
             assert_eq!(std::ptr::read_volatile(mid as *const u32), 0x55AA_1234);
 
-            map_none(mid, WIN_GRAN);
+            map_none(mid, WIN_GRAN).expect("unview mid, WIN_GRAN");
             let mut tr = tracker().lock().unwrap();
             assert!(!tr.privates.contains_key(&mid));
             let ph = tr.placeholders.get(&base).expect("coalesced back into base");
@@ -1630,7 +1630,7 @@ mod tests {
                 );
             }
             std::ptr::write_volatile(mid as *mut u32, 0xCAFE_55AA);
-            map_none(mid, WIN_GRAN);
+            map_none(mid, WIN_GRAN).expect("unview mid, WIN_GRAN");
             // Must remain committed until `release_handle` runs (after vkFreeMemory).
             assert_eq!(std::ptr::read_volatile(mid as *const u32), 0xCAFE_55AA);
             assert!(tracker().lock().unwrap().privates.contains_key(&mid));

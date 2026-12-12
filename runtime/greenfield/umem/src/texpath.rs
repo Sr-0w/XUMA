@@ -968,7 +968,7 @@ mod tests {
     #[test]
     fn a_burst_of_new_textures_is_a_scene_change() {
         let mut s = State::default();
-        let mut made = |s: &mut State, id: u64, at: u64| {
+        let made = |s: &mut State, id: u64, at: u64| {
             let e = s.episode(at);
             s.texs.push(tex(|t| (t.id, t.made, t.episode) = (id, at, e)));
         };

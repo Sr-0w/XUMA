@@ -2628,7 +2628,7 @@ mod tests {
             S_OK
         }
         // A fence object: its method table's slot 10 (0x50) is Signal.
-        let table: [usize; 11] = std::array::from_fn(|i| if i == 10 { fake_signal as usize } else { 0 });
+        let table: [usize; 11] = std::array::from_fn(|i| if i == 10 { fake_signal as *const () as usize } else { 0 });
         let fence_object: [usize; 1] = [table.as_ptr() as usize];
         let plain = pattern(64 * 1024);
         let (_dir, file) = file_with(&plain);

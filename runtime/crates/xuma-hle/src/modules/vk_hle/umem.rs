@@ -313,12 +313,6 @@ fn summary() {
     }
 }
 
-/// Blocks and bytes umem holds now (tested by `xmem`'s `umem_backs_gpu_allocations` test).
-#[cfg(test)]
-pub(crate) fn totals() -> (u64, u64) {
-    (BLOCKS.iter().map(|b| b.load(Ordering::Relaxed)).sum(), BYTES.iter().map(|b| b.load(Ordering::Relaxed)).sum())
-}
-
 /// The title's allocation `[at, at + len)` is committed (read-write when `readwrite`, else with the
 /// host protection `host`): put a buffer object under it if its attributes say GPU memory.
 /// Returns whether umem took it.
