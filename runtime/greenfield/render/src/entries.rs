@@ -134,6 +134,8 @@ impl EntryWriter<'_> {
             return false;
         };
         self.heap.image_view(self.gpu, slot, srv, view, ash::vk::ImageLayout::GENERAL);
+        // The image looks at this slot when it ends (no descriptor outlives its image).
+        self.images.shown(resource, slot);
         self.stats.textures += 1;
         true
     }

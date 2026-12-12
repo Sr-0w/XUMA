@@ -7,8 +7,16 @@
 //! title barrier only orders memory (barrier.rs).
 //!
 //! Views are made from the title's view descriptions (`D3D12_SHADER_RESOURCE_VIEW_DESC` /
-//! `D3D12_UNORDERED_ACCESS_VIEW_DESC` words) once per distinct view of an image and kept with it.
-//! An image the title lets go is destroyed after the GPU completed its last reader.
+//! `D3D12_UNORDERED_ACCESS_VIEW_DESC` words) once per distinct view of an image and kept with it,
+//! as are the attachment views made of it (`attach`).
+//!
+//! **An image's end** (docs/xuma/resource-lifetime.md). An image ends when the title lets it go,
+//! when its id is made again, or when its owner ends it (a placed texture). It is destroyed, with
+//! its views and its memory given back, once:
+//! 1. the GPU completed the last submission that may use it (the value its end names); and
+//! 2. no descriptor shows it. The image knows the slots its views were written to; those that
+//!    still show it then read null from there on, and the image waits for the work submitted
+//!    before that, which may have read the descriptor a moment earlier (`retire::TwoStep`).
 
 use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
@@ -17,7 +25,6 @@ use ash::vk;
 use frame::texture::TextureInfo;
 
 use crate::gpu::Gpu;
-use crate::retire::RetireQueue;
 use crate::views::Fx;
 
 /// `D3D12_RESOURCE_FLAGS`.
@@ -64,6 +71,10 @@ pub struct Image {
     /// Made by `Images::make`, waiting for the layout change to `GENERAL` (`take_new`).
     fresh: bool,
     views: Vec<(ViewKey, vk::ImageView)>,
+    /// Attachment views of it (render targets), destroyed with it.
+    attachments: Vec<vk::ImageView>,
+    /// The descriptor slots its views were written to.
+    shown_at: crate::heap::ShownAt,
 }
 
 /// What images were made and what was refused, counted (rule 5).
@@ -103,15 +114,25 @@ pub struct ImageStats {
     pub declared_waiting: u64,
     pub made_when_named: u64,
     pub named_failed: u64,
-    /// Ended images some descriptor still showed, and how many descriptors (made null).
+    /// Ended images some descriptor still showed when their own work was done, and how many
+    /// descriptors (made null): of view-table entries (the title let the texture go and kept an
+    /// entry of it), and of other slots (`stale_inline`: the host's own, which their owners
+    /// take back before the image ends; counted apart because none is expected).
     pub stale_images: u64,
     pub stale_descriptors: u64,
+    pub stale_inline: u64,
+    /// Ids made again while their image was alive (the old image ended as if let go).
+    pub remade: u64,
+    /// Attachment views made of images, and destroyed with them.
+    pub attachments: u64,
 }
 
 struct Gone {
     image: vk::Image,
     mem: Mem,
+    /// Every view of it: those descriptors may show, then its attachment views.
     views: Vec<vk::ImageView>,
+    shown_at: crate::heap::ShownAt,
 }
 
 /// An image's memory: `(block, offset, bytes taken)` of a shared block, or its own allocation.
@@ -205,12 +226,12 @@ impl Blocks {
 pub struct Images {
     by_id: HashMap<u64, Image, BuildHasherDefault<Fx>>,
     blocks: Blocks,
-    retiring: RetireQueue<Gone>,
-    /// Ended images some descriptor still showed when their own work was done: those descriptors
-    /// read null now, and work submitted before that is waited for (`completed`).
-    condemned: RetireQueue<Gone>,
+    /// The images that ended (module note).
+    retiring: crate::retire::TwoStep<Gone>,
     /// The descriptors the images are shown through; none in tools that have no heap.
     heap: Option<std::sync::Arc<crate::heap::Heap>>,
+    /// View-table entry slots made null because the image they showed ended (`take_unshown`).
+    unshown: Vec<u32>,
     /// The last value submitted to the renderer's timeline.
     submitted: u64,
     /// The images made and not yet handed to their first submission (`take_new`), and the bytes
@@ -320,12 +341,10 @@ impl Images {
     /// The old renderer made a texture when a slot or a copy named it (`ensure_image_or`).
     pub fn declare(&mut self, id: u64, info: TextureInfo, base: u32) {
         if let Some(old) = self.by_id.remove(&id) {
-            // The id was made again without a GONE between: the old image goes after the GPU.
-            census(&mut self.stats, &old, false);
-            if old.fresh {
-                self.fresh_bytes = self.fresh_bytes.saturating_sub(old.info.contents_bytes);
-            }
-            self.retiring.push(self.submitted + 1, Gone { image: old.image, mem: old.mem, views: old.views.into_iter().map(|v| v.1).collect() });
+            // The id was made again without a GONE between: the old image ends as if let go
+            // (the submission being built may name it).
+            self.stats.remade += 1;
+            self.end(old, self.submitted + 1);
         }
         self.waiting.insert(id, (info, base));
         self.stats.declared_waiting = self.waiting.len() as u64;
@@ -382,7 +401,8 @@ impl Images {
     /// False when nothing is retiring (or no timeline, or the wait failed).
     fn wait_retiring(&mut self, g: &Gpu) -> bool {
         let (Some(value), false) = (self.retiring.newest(), self.timeline == vk::Semaphore::null()) else { return false };
-        // (An image ended now waits for the submission being built: only what is submitted ends.)
+        // (An image ended now waits for the submission being built: only what is submitted ends.
+        // A wait for a value not submitted would not end.)
         let value = value.min(self.submitted);
         let t0 = std::time::Instant::now();
         let (sems, vals) = ([self.timeline], [value]);
@@ -567,17 +587,33 @@ impl Images {
                 return Err(format!("bind image memory: {e}"));
             }
             let mips = info.mips.max(1) - base;
-            let made = Image { image, mem, format, depth, stencil, ty, extent, mips, layers: layers.max(1), base, bytes: req.size, target: usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT), samples, info, fresh: true, views: Vec::new() };
+            let made = Image {
+                image,
+                mem,
+                format,
+                depth,
+                stencil,
+                ty,
+                extent,
+                mips,
+                layers: layers.max(1),
+                base,
+                bytes: req.size,
+                target: usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT),
+                samples,
+                info,
+                fresh: true,
+                views: Vec::new(),
+                attachments: Vec::new(),
+                shown_at: Default::default(),
+            };
             census(&mut self.stats, &made, true);
             self.fresh.push(id);
             self.fresh_bytes += made.info.contents_bytes;
             if let Some(old) = self.by_id.insert(id, made) {
-                // The id was made again without a GONE between: the old image goes after the GPU.
-                census(&mut self.stats, &old, false);
-                if old.fresh {
-                    self.fresh_bytes = self.fresh_bytes.saturating_sub(old.info.contents_bytes);
-                }
-                self.retiring.push(self.submitted + 1, Gone { image: old.image, mem: old.mem, views: old.views.into_iter().map(|v| v.1).collect() });
+                // The id was made again without a GONE between: the old image ends as if let go.
+                self.stats.remade += 1;
+                self.end(old, self.submitted + 1);
             }
         }
         self.stats.made += 1;
@@ -653,49 +689,93 @@ impl Images {
         Some(v)
     }
 
+    /// A view of image `id` was written to descriptor slot `slot` (the heap's writer tells
+    /// every such write): the image looks at that slot when it ends.
+    #[inline]
+    pub fn shown(&mut self, id: u64, slot: u32) {
+        let (Some(img), Some(heap)) = (self.by_id.get_mut(&id), self.heap.as_ref()) else { return };
+        let views = &img.views;
+        img.shown_at.add(slot, |s| heap.shows(s).is_some_and(|v| views.iter().any(|x| x.1 == v)));
+    }
+
+    /// Attachment view `view` was made of image `id`: it is the image's from now on, destroyed
+    /// with it. False when the image is not there (the view stays the caller's).
+    pub fn attach(&mut self, id: u64, view: vk::ImageView) -> bool {
+        let Some(img) = self.by_id.get_mut(&id) else { return false };
+        img.attachments.push(view);
+        self.stats.attachments += 1;
+        true
+    }
+
     /// The title let image `id` go; work up to timeline value `last_use` may still read it.
     pub fn gone(&mut self, id: u64, last_use: u64) {
         if self.waiting.remove(&id).is_some() {
             self.stats.declared_waiting = self.waiting.len() as u64;
         }
         if let Some(img) = self.by_id.remove(&id) {
-            census(&mut self.stats, &img, false);
-            if img.fresh {
-                self.fresh_bytes = self.fresh_bytes.saturating_sub(img.info.contents_bytes);
-            }
-            self.retiring.push(last_use, Gone { image: img.image, mem: img.mem, views: img.views.into_iter().map(|v| v.1).collect() });
+            self.end(img, last_use);
         }
     }
 
-    /// Destroys the images the GPU is done with.
+    /// Image `img` (out of the table already) ended; work up to `last_use` may use it.
+    fn end(&mut self, img: Image, last_use: u64) {
+        census(&mut self.stats, &img, false);
+        if img.fresh {
+            self.fresh_bytes = self.fresh_bytes.saturating_sub(img.info.contents_bytes);
+        }
+        let views = img.views.into_iter().map(|v| v.1).chain(img.attachments).collect();
+        self.retiring.push(last_use, Gone { image: img.image, mem: img.mem, views, shown_at: img.shown_at });
+    }
+
+    /// The view-table entry slots made null since the last call because the image they showed
+    /// ended while the title kept the entry: their owner makes them again from what the view
+    /// table says of them (the texture made again under its id), or leaves them waiting for it.
+    pub fn take_unshown(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.unshown)
+    }
+
+    /// Images that ended and are not destroyed yet.
+    pub fn retiring(&self) -> usize {
+        self.retiring.len()
+    }
+
+    /// Destroys the images the GPU is done with (module note): `done` is a value the timeline
+    /// reached, at most the last submitted (`set_submitted`).
     pub fn completed(&mut self, g: &Gpu, done: u64) {
         let blocks_before = self.stats.blocks;
         let mut own_freed = false;
         self.device_full = self.device_full.saturating_sub(1);
-        // Their own work is done. A descriptor that still shows one reads null from here; work
-        // submitted before may still read it, so the image waits for that too.
-        let (heap, condemned, submitted) = (&self.heap, &mut self.condemned, self.submitted);
-        let mut stale = (0u64, 0u64);
+        let (heap, stats, unshown) = (&self.heap, &mut self.stats, &mut self.unshown);
         let mut free = Vec::new();
-        condemned.drain(done, |x| free.push(x));
-        self.retiring.drain(done, |x| {
-            let n: u32 = heap.as_ref().map_or(0, |h| x.views.iter().map(|&v| h.let_go(v)).sum());
-            if n > 0 {
-                stale.0 += 1;
-                stale.1 += u64::from(n);
-            }
-            if n == 0 || done >= submitted {
-                free.push(x);
-            } else {
-                condemned.push(submitted, x);
-            }
-        });
-        self.stats.stale_images += stale.0;
-        self.stats.stale_descriptors += stale.1;
+        self.retiring.drain(
+            done,
+            self.submitted,
+            // Its own work is done: the slots that still show it read null from here.
+            |x| {
+                let Some(h) = heap.as_ref() else { return false };
+                let (mut entries, mut inline) = (0u64, 0u64);
+                for &slot in x.shown_at.slots() {
+                    if h.null_if_shows(slot, &x.views) {
+                        if crate::heap::Heap::is_entry(slot) {
+                            entries += 1;
+                            unshown.push(slot);
+                        } else {
+                            inline += 1;
+                        }
+                    }
+                }
+                stats.stale_images += u64::from(entries + inline > 0);
+                stats.stale_descriptors += entries + inline;
+                stats.stale_inline += inline;
+                entries + inline > 0
+            },
+            |x| free.push(x),
+        );
         let stats = &mut self.stats;
         let blocks = &mut self.blocks;
         free.into_iter().for_each(|x| {
-            // SAFETY: no submitted work reads it any more (retire order).
+            // SAFETY: the GPU completed the last submission that may use it, and no descriptor
+            // shows it since before the last submission still running (module note).
             unsafe {
                 x.views.iter().for_each(|&v| g.dev.destroy_image_view(v, None));
                 g.dev.destroy_image(x.image, None);
@@ -922,6 +1002,8 @@ mod tests {
             info,
             fresh: false,
             views: Vec::new(),
+            attachments: Vec::new(),
+            shown_at: Default::default(),
         }
     }
 

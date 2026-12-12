@@ -3,8 +3,10 @@
 //!
 //! A slot freed while work that reads it may still run goes through a [`RetireQueue`]: it is
 //! reused once the timeline passes the value of the last submission that could read it, so a
-//! running shader never sees another view at its slot. Allocation and release are O(1): a
-//! free list plus a bump pointer, no bitmap scan.
+//! running shader never sees another view at its slot. When it comes back its owner is told
+//! (`completed`'s `freed`) and makes it null: a free slot shows nothing, so no descriptor of
+//! this range outlives what it showed. Allocation and release are O(1): a free list plus a bump
+//! pointer, no bitmap scan.
 
 use crate::retire::RetireQueue;
 
@@ -45,11 +47,15 @@ impl SlotArena {
         self.retiring.push(last_use, slot);
     }
 
-    /// The GPU completed work up to `completed`: the slots it was the last to read are free.
+    /// The GPU completed work up to `completed`: the slots it was the last to read are free,
+    /// each told to `freed` first (nothing names it any more: its descriptor is made null).
     #[inline]
-    pub fn completed(&mut self, completed: u64) {
+    pub fn completed(&mut self, completed: u64, mut freed: impl FnMut(u32)) {
         let free = &mut self.free;
-        self.retiring.drain(completed, |s| free.push(s));
+        self.retiring.drain(completed, |s| {
+            freed(s);
+            free.push(s);
+        });
     }
 
     #[inline]
@@ -86,9 +92,14 @@ mod tests {
         let s = a.alloc().unwrap();
         a.release(s, 7);
         assert_eq!(a.alloc(), None, "still read by work up to value 7");
-        a.completed(6);
+        let mut freed = vec![];
+        a.completed(6, |s| freed.push(s));
         assert_eq!(a.alloc(), None);
-        a.completed(7);
+        assert!(freed.is_empty());
+        a.completed(7, |s| freed.push(s));
+        assert_eq!(freed, [s], "told once, when it comes back");
         assert_eq!(a.alloc(), Some(s));
+        a.completed(8, |s| freed.push(s));
+        assert_eq!(freed, [s]);
     }
 }
