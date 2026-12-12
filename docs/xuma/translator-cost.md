@@ -65,22 +65,113 @@ reuse the descriptor index from an earlier dominating access.
   and both key words to match. The existing miss path and probe order remain
   the same.
 - A synthetic shader exercises two live texture samples through one source
-  with a store between them. The tests count the emitted atomics, samples
-  and placed probes after DXIL optimisation.
+  with a control-flow edge between them and both results exported. The tests
+  count the emitted atomics, samples and placed probes after DXIL optimisation.
 
-## Remaining verification
+## Fresh offline comparison
 
-The offline corpus is staged in scratch using the same
-`<stage>-<hash>.bin` input convention as `vk-store warm`. It includes the
-largest 200 rows with a container and the 40 historical pairs. These 240
-current modules occupy 972,354,876 bytes and contain 48,666,919 SPIR-V
-instructions. A per-shader and per-opcode historical manifest was generated
-in scratch. Running the production `dxil-probe` arguments on the stored
-DXIL for `398971d1` reproduced its stored SPIR-V byte for byte. Re-translating the corpus before and after the patch and running
-the test suites are pending while the benchmark lock is held.
+A small executable calls the normal `xuma_translate::dispatch` entry point.
+Each arm uses the same source containers and the render-core direct descriptor
+settings. The converter, pixel push base, title base and root arguments match
+`vk-store warm`. The conversion used the installed converter whose identity
+matches translator 15's store. Running these arguments on the stored DXIL for
+`398971d1` reproduced the stored SPIR-V byte for byte. Fresh baseline output
+for that shader also matched the store byte for byte. All 240 ranked baseline
+modules matched the stored byte size and opcode histogram individually.
 
-Lookups in sibling control-flow blocks can still have separate copies when
-no earlier matching lookup dominates them. Each remaining placed lookup
-still reads all four keys, including on the ordinary entry path. The
-render-core target of making every record name an entry would remove that
-path at its source. Fidelity and GPU frame time need the integrator's run.
+| Stage | Shaders | Before bytes | After bytes | Before instructions | After instructions |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Compute | 200 | 902,216,916 | 693,862,076 | 45,120,397 | 34,513,808 |
+| Pixel | 22 | 43,712,124 | 30,462,640 | 2,224,211 | 1,541,604 |
+| Mesh | 21 | 28,242,048 | 22,043,748 | 1,413,338 | 1,096,028 |
+| Total | 243 | 974,171,088 | 746,368,464 | 48,757,946 | 37,151,440 |
+
+The full sample covers the 200 largest entries with source containers, the 40
+paired pixel and mesh entries, and three named examples. The measurement
+manifest in scratch has size and instruction counts per shader. It also has
+per-opcode counts for every arm that translated that shader. Across the 243
+modules, the patch removes 227,802,624 bytes (23.4%) and 11,606,506
+instructions (23.8%).
+
+| Example | Before bytes | After bytes | Before instructions | After instructions | AtomicOr before → after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Pixel `398971d1` | 1,151,572 | 929,680 | 57,632 | 46,200 | 73 → 0 |
+| Pixel `9106dcae` | 421,700 | 303,560 | 21,232 | 15,240 | 19 → 0 |
+| Mesh `5bd95fde` | 242,940 | 187,908 | 12,163 | 9,437 | 0 → 0 |
+
+## Attribution of historical growth
+
+The matched pixel and mesh groups use an ordered series of changes. Each row
+reports the reduction from the preceding arm. Descriptor records and other
+immutable table reads are shared in the record arm. The final arm also shares
+the four placed key probes, their comparisons, and the index resolution that
+depends on them.
+
+### Pixel
+
+The historical increase was 33,283,264 bytes and 1,677,191 instructions.
+
+| Cause or residual | SPIR-V bytes | Share of byte growth | Instructions | Share of instruction growth |
+| --- | ---: | ---: | ---: | ---: |
+| Use marks | 2,441,744 | 7.3% | 131,386 | 7.8% |
+| Integer descriptor reads | 1,709,360 | 5.1% | 106,886 | 6.4% |
+| Record and other table-read reuse | 5,329,216 | 16.0% | 262,907 | 15.7% |
+| Placed-probe reuse | 3,429,132 | 10.3% | 164,004 | 9.8% |
+| Remaining growth over the old store | 20,373,812 | 61.2% | 1,012,008 | 60.3% |
+
+### Mesh
+
+The historical increase was 20,579,992 bytes and 1,021,978 instructions.
+
+| Cause or residual | SPIR-V bytes | Share of byte growth | Instructions | Share of instruction growth |
+| --- | ---: | ---: | ---: | ---: |
+| Use marks | 2,024,648 | 9.8% | 104,124 | 10.2% |
+| Integer descriptor reads | 809,056 | 3.9% | 50,651 | 5.0% |
+| Record and other table-read reuse | 3,037,704 | 14.8% | 146,807 | 14.4% |
+| Placed-probe reuse | 271,860 | 1.3% | 13,002 | 1.3% |
+| Remaining growth over the old store | 14,436,724 | 70.1% | 707,394 | 69.2% |
+
+Largest remaining opcode increases in either group, comparing the optimised
+arm with the old store.
+
+| SPIR-V opcode | Pixel old → after | Mesh old → after |
+| --- | ---: | ---: |
+| CompositeExtract | 14,893 → 181,525 | 12,551 → 135,241 |
+| IAdd | 6,861 → 126,615 | 13,012 → 93,307 |
+| Select | 31,848 → 139,944 | 42,438 → 134,096 |
+| BitwiseAnd | 4,830 → 72,603 | 6,665 → 53,152 |
+| IEqual | 3,208 → 71,565 | 3,262 → 42,612 |
+| Bitcast | 59,020 → 108,438 | 44,472 → 87,053 |
+| LogicalAnd | 457 → 49,705 | 920 → 31,797 |
+| ShiftLeftLogical | 1,380 → 43,222 | 3,395 → 37,013 |
+| ULessThan | 245 → 35,464 | 457 → 29,443 |
+| InBoundsAccessChain | 0 → 37,150 | 451 → 24,410 |
+
+The remaining work includes separate lookups in sibling control-flow blocks
+when no equivalent lookup dominates both. Each remaining placed lookup reads
+all four keys, including on the ordinary entry path, and direct buffer views
+still decode their address and shape metadata. The opcode comparison also
+includes the conformance changes between stores. Their individual costs
+remain unmeasured. Making every record name an entry would remove the placed
+path from the renderer's shaders.
+
+## Validation
+
+- The four-job release build succeeded. The CPU unit pass ran 337 tests
+  successfully, including both new regressions and the corpus parser. It
+  left 11 ignored and filtered 66 for device-dependent or separately run
+  checks.
+- CPU corpus translation ran under both host conventions and again with
+  the render-core settings. Each pass translated 95 of 96 cases, with the
+  existing `wave/prefix products` refusal.
+- `xuma-translate` passed all five tests.
+- With GPU backends enabled, the unit suite passed 402 tests and ignored 11.
+  It ran in two windows to respect the three-minute GPU lock limit.
+- GPU conformance ran after `BENCH.lock` cleared. It reported 86 passing
+  cases and ten existing exceptions, covering structured views in the D3D12
+  test host, Vulkan ray queries, and `wave/prefix products`. It reported
+  zero new failures.
+
+The campaign measured offline code size and instruction counts. The
+integrator owns the bake, the `xuma-warm` profile selection, and the frame-time
+and fidelity measurements.
