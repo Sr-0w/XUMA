@@ -170,31 +170,7 @@ impl GraphicsState {
                         BackFace: d.BackFace,
                     };
                 }
-                12 => {
-                    let layout = at.add(8).cast::<D3D12_INPUT_LAYOUT_DESC>().read_unaligned();
-                    if layout.pInputElementDescs.is_null() {
-                        return;
-                    }
-                    let elements = std::slice::from_raw_parts(
-                        layout.pInputElementDescs,
-                        layout.NumElements as usize,
-                    );
-                    self.names = elements
-                        .iter()
-                        .map(|e| CStr::from_ptr(e.SemanticName.0.cast()).to_owned())
-                        .collect();
-                    self.inputs = elements
-                        .iter()
-                        .zip(&self.names)
-                        .map(|(e, name)| D3D12_INPUT_ELEMENT_DESC {
-                            SemanticName: PCSTR(name.as_ptr().cast()),
-                            Format: DXGI_FORMAT(
-                                crate::resource::pc_format(e.Format.0 as u32) as i32
-                            ),
-                            ..*e
-                        })
-                        .collect();
-                }
+                12 => self.input_layout(&at.add(8).cast::<D3D12_INPUT_LAYOUT_DESC>().read_unaligned()),
                 13 => {
                     self.strip_cut =
                         D3D12_INDEX_BUFFER_STRIP_CUT_VALUE(data.cast::<i32>().read_unaligned())
@@ -203,22 +179,60 @@ impl GraphicsState {
                     self.topology =
                         D3D12_PRIMITIVE_TOPOLOGY_TYPE(data.cast::<i32>().read_unaligned())
                 }
-                15 => {
-                    self.targets = data.cast::<D3D12_RT_FORMAT_ARRAY>().read_unaligned();
-                    self.title_targets = self.targets;
-                    for f in &mut self.targets.RTFormats {
-                        f.0 = crate::resource::pc_format(f.0 as u32) as i32;
-                    }
-                }
-                16 => {
-                    let f = data.cast::<u32>().read_unaligned();
-                    self.title_depth_format = DXGI_FORMAT(f as i32);
-                    self.depth_format = DXGI_FORMAT(crate::resource::pc_format(f) as i32);
-                }
+                15 => self.target_formats(data.cast::<D3D12_RT_FORMAT_ARRAY>().read_unaligned()),
+                16 => self.depth_stencil_format(data.cast::<u32>().read_unaligned()),
                 17 => self.samples = data.cast::<DXGI_SAMPLE_DESC>().read_unaligned(),
+                25 => console_options("pixel shader", pixel_shader_options(&data.cast::<[u32; 8]>().read_unaligned())),
+                26 => console_options("depth-stencil", depth_stencil_options(&data.cast::<[u8; 22]>().read_unaligned())),
+                // 27 to 29: how many waves and compute units the console gives the stages, no
+                // effect on what they compute.
                 _ => {}
             }
         }
+    }
+
+    /// The state of a plain description (the console's has the API's layout): the same fields a
+    /// stream gives, from their places in the description.
+    ///
+    /// # Safety
+    /// The input layout's elements and names are readable.
+    pub(crate) unsafe fn of_desc(d: &D3D12_GRAPHICS_PIPELINE_STATE_DESC) -> GraphicsState {
+        let mut g = GraphicsState { blend: d.BlendState, sample_mask: d.SampleMask, rasterizer: d.RasterizerState, depth: d.DepthStencilState, strip_cut: d.IBStripCutValue, topology: d.PrimitiveTopologyType, samples: d.SampleDesc, ..GraphicsState::default() };
+        // SAFETY: the caller's.
+        unsafe { g.input_layout(&d.InputLayout) };
+        g.target_formats(D3D12_RT_FORMAT_ARRAY { RTFormats: d.RTVFormats, NumRenderTargets: d.NumRenderTargets });
+        g.depth_stencil_format(d.DSVFormat.0 as u32);
+        g
+    }
+
+    /// # Safety
+    /// The layout's elements and their names are readable.
+    unsafe fn input_layout(&mut self, layout: &D3D12_INPUT_LAYOUT_DESC) {
+        if layout.pInputElementDescs.is_null() {
+            return;
+        }
+        // SAFETY: the caller's.
+        let elements = unsafe { std::slice::from_raw_parts(layout.pInputElementDescs, layout.NumElements as usize) };
+        // SAFETY: the caller's.
+        self.names = elements.iter().map(|e| unsafe { CStr::from_ptr(e.SemanticName.0.cast()) }.to_owned()).collect();
+        self.inputs = elements
+            .iter()
+            .zip(&self.names)
+            .map(|(e, name)| D3D12_INPUT_ELEMENT_DESC { SemanticName: PCSTR(name.as_ptr().cast()), Format: DXGI_FORMAT(crate::resource::pc_format(e.Format.0 as u32) as i32), ..*e })
+            .collect();
+    }
+
+    fn target_formats(&mut self, targets: D3D12_RT_FORMAT_ARRAY) {
+        self.targets = targets;
+        self.title_targets = targets;
+        for f in &mut self.targets.RTFormats {
+            f.0 = crate::resource::pc_format(f.0 as u32) as i32;
+        }
+    }
+
+    fn depth_stencil_format(&mut self, f: u32) {
+        self.title_depth_format = DXGI_FORMAT(f as i32);
+        self.depth_format = DXGI_FORMAT(crate::resource::pc_format(f) as i32);
     }
 
     /// Everything the state holds, as text: part of a pipeline's name in
@@ -285,6 +299,44 @@ impl GraphicsState {
                 }
             })
             .collect()
+    }
+}
+
+/// The console's pixel shader options (8 words: per-sample iteration, Z order, texture kill,
+/// execution on hierarchical fail, execution on no-op, depth before shader, conservative Z
+/// export, out-of-order rasterization) that change what is drawn: the first six when not their
+/// default 0. Conservative Z export (a promise the shader keeps about its depth) and out-of-order
+/// rasterization (the console may blend out of order; in order is one of its results) do not.
+fn pixel_shader_options(w: &[u32; 8]) -> Vec<String> {
+    const NAMES: [&str; 6] = ["per-sample iteration", "Z order", "texture kill", "execution on hierarchical fail", "execution on no-op", "depth before shader"];
+    NAMES.iter().zip(w).filter(|(_, v)| **v != 0).map(|(n, v)| format!("{n} {v}")).collect()
+}
+
+/// The console's depth-stencil options (back face disable, depth bounds disable, colour writes
+/// on depth fail, colour writes on depth pass disabled, the back face's stencil read and write
+/// masks, test and operation reference values per face) away from their defaults (0, and 1 for
+/// the operation references).
+fn depth_stencil_options(b: &[u8; 22]) -> Vec<String> {
+    let word = |k: usize| u32::from_le_bytes([b[4 * k], b[4 * k + 1], b[4 * k + 2], b[4 * k + 3]]);
+    let mut out = Vec::new();
+    for (k, n) in ["back face disable", "depth bounds disable", "colour writes on depth fail", "colour writes on depth pass disabled"].iter().enumerate() {
+        if word(k) != 0 {
+            out.push(format!("{n} {}", word(k)));
+        }
+    }
+    for (k, (n, default)) in [("back stencil read mask", 0), ("back stencil write mask", 0), ("front stencil test reference", 0), ("back stencil test reference", 0), ("front stencil operation reference", 1), ("back stencil operation reference", 1)].iter().enumerate() {
+        if b[16 + k] != *default {
+            out.push(format!("{n} {}", b[16 + k]));
+        }
+    }
+    out
+}
+
+/// A console pipeline option the host pipelines do not make: an error (rule 32), never a
+/// pipeline drawn as if the title had not asked.
+fn console_options(what: &str, set: Vec<String>) {
+    if !set.is_empty() {
+        umem::loud::fail("console pipeline options the host does not make", || format!("{what}: {}", set.join(", ")));
     }
 }
 
@@ -448,6 +500,42 @@ mod tests {
             element(DXGI_FORMAT_R32G32B32_FLOAT, APPEND),
         ];
         assert_eq!(offsets(&c), [0, 4, 12]);
+    }
+
+    /// A plain description gives the state a stream would: blend, rasterizer, depth, inputs,
+    /// topology, target and depth formats, samples. Before, it kept the shaders alone and its
+    /// draws had no state.
+    #[test]
+    fn a_plain_description_keeps_its_state() {
+        let inputs = [element(DXGI_FORMAT_R32G32_FLOAT, 0)];
+        let mut d = D3D12_GRAPHICS_PIPELINE_STATE_DESC { SampleMask: 0xf, PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, NumRenderTargets: 1, DSVFormat: DXGI_FORMAT_D32_FLOAT, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, ..Default::default() };
+        d.RasterizerState.CullMode = D3D12_CULL_MODE_FRONT;
+        d.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
+        d.RTVFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        d.InputLayout = D3D12_INPUT_LAYOUT_DESC { pInputElementDescs: inputs.as_ptr(), NumElements: 1 };
+        // SAFETY: the layout lives across the call.
+        let g = unsafe { GraphicsState::of_desc(&d) };
+        assert_eq!((g.sample_mask, g.rasterizer.CullMode, g.depth.DepthFunc), (0xf, D3D12_CULL_MODE_FRONT, D3D12_COMPARISON_FUNC_GREATER_EQUAL));
+        assert_eq!((g.targets.NumRenderTargets, g.title_targets.RTFormats[0], g.title_depth_format), (1, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_D32_FLOAT));
+        assert_eq!((g.inputs.len(), g.names[0].to_bytes()), (1, &b"TEXCOORD"[..]));
+        assert_eq!(g.topology, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
+    }
+
+    /// The console's options at their defaults ask nothing; any other value is named.
+    #[test]
+    fn console_options_away_from_their_defaults_are_named() {
+        assert!(pixel_shader_options(&[0; 8]).is_empty());
+        // Conservative Z export and out-of-order rasterization change nothing drawn.
+        assert!(pixel_shader_options(&[0, 0, 0, 0, 0, 0, 3, 4]).is_empty());
+        assert_eq!(pixel_shader_options(&[0, 2, 0, 0, 0, 1, 0, 0]), ["Z order 2", "depth before shader 1"]);
+        let mut d = [0u8; 22];
+        d[20] = 1;
+        d[21] = 1;
+        assert!(depth_stencil_options(&d).is_empty());
+        d[0] = 1;
+        d[17] = 0x0f;
+        d[21] = 3;
+        assert_eq!(depth_stencil_options(&d), ["back face disable 1", "back stencil write mask 15", "back stencil operation reference 3"]);
     }
 
     /// An explicit offset near 4 GiB overflowed the next appended offset

@@ -659,6 +659,27 @@ mod tests {
         }
     }
 
+    /// Every vertex format of the title's input layouts (the store's recorded states: 2, 6, 10,
+    /// 16, 17, 24, 28, 30, 41) maps to its Vulkan format and size.
+    #[test]
+    fn the_titles_vertex_formats() {
+        use vk::Format as F;
+        for (dxgi, vkf, bytes) in [
+            (2, F::R32G32B32A32_SFLOAT, 16),
+            (6, F::R32G32B32_SFLOAT, 12),
+            (10, F::R16G16B16A16_SFLOAT, 8),
+            (16, F::R32G32_SFLOAT, 8),
+            (17, F::R32G32_UINT, 8),
+            (24, F::A2B10G10R10_UNORM_PACK32, 4),
+            (28, F::R8G8B8A8_UNORM, 4),
+            (30, F::R8G8B8A8_UINT, 4),
+            (41, F::R32_SFLOAT, 4),
+        ] {
+            assert_eq!(target_format(dxgi), vkf, "{dxgi}");
+            assert_eq!(crate::desc::buffer_format(dxgi).map(|f| f.bytes), Some(bytes), "{dxgi}");
+        }
+    }
+
     #[test]
     fn vertex_inputs_follow_the_signature_and_append_aligned() {
         let mut g = state();

@@ -447,10 +447,14 @@ pub(crate) extern "system" fn create_graphics(
     };
     let stages = GRAPHICS_STAGES.iter().zip(&desc.stages);
     let shaders = stages.filter_map(|(s, c)| copy(s, c)).collect();
+    // The whole description: the console's has the API's layout, which the head begins.
+    #[cfg(windows)]
+    // SAFETY: the title passes a whole description, its input layout readable.
+    let graphics = Some(Box::new(unsafe { host::GraphicsState::of_desc(&*std::ptr::from_ref(desc).cast::<windows::Win32::Graphics::Direct3D12::D3D12_GRAPHICS_PIPELINE_STATE_DESC>()) }));
     hand_out(
         shaders,
         #[cfg(windows)]
-        None,
+        graphics,
         iid,
         out,
     )
@@ -501,7 +505,12 @@ pub(crate) struct StreamDesc {
 
 /// A subobject type's size (type included), and the stage it is if it is a
 /// shader. The console numbers amplification and mesh shaders 23 and 24
-/// (PC: 24 and 25); its own types from 25 on are not sized yet.
+/// (PC: 24 and 25). Its own types (the console contract's stream ABI, each
+/// an `alignas(void*)` type word then its description): 25 pixel shader
+/// options (8 words), 26 depth-stencil options (4 words, 6 bytes), 27
+/// graphics shader limits (15 words), 28 tessellation parameters (3 words),
+/// 29 compute shader limits (6 words). 100 to 102 (depth-stencil 2,
+/// rasterizer 1 and 2) have no description in the contract: not sized.
 fn subobject(kind: u32) -> Option<(usize, Option<&'static str>)> {
     let stage = |name| Some((24, Some(name)));
     match kind {
@@ -522,6 +531,10 @@ fn subobject(kind: u32) -> Option<(usize, Option<&'static str>)> {
         17 => Some((16, None)),
         21 => Some((64, None)),
         22 => Some((32, None)),
+        25 => Some((40, None)),
+        26 | 29 => Some((32, None)),
+        27 => Some((64, None)),
+        28 => Some((16, None)),
         9 | 13 | 14 | 16 | 18 | 20 => Some((8, None)),
         _ => None,
     }
@@ -550,11 +563,12 @@ pub(crate) extern "system" fn create_stream(
         // SAFETY: inside the stream the title passes.
         let kind = unsafe { desc.stream.add(at).cast::<u32>().read_unaligned() };
         let Some((size, stage)) = subobject(kind) else {
-            tracing::warn!(
-                kind,
-                at,
-                "pipeline subobject of unknown size; the rest is ignored"
-            );
+            // The rest of the stream cannot be found: its state would be D3D12's defaults, not
+            // the title's (rule 32).
+            #[cfg(windows)]
+            umem::loud::fail("pipeline stream subobject of a type the contract does not size (the rest of the stream is lost)", || format!("type {kind} at byte {at} of {}", desc.size));
+            #[cfg(not(windows))]
+            tracing::error!(kind, at, "rule32: pipeline stream subobject of unknown size; the rest is lost");
             break;
         };
         if let Some(stage) = stage {
@@ -621,6 +635,20 @@ mod tests {
             .collect()
     }
 
+    /// Every subobject of the console's stream ABI is sized (its type word, then its description,
+    /// to the next 8 bytes): a stream with console options goes on to the state after them.
+    #[test]
+    fn console_subobjects_are_sized() {
+        for (kind, words) in [(25u32, 8usize), (26, 6), (27, 15), (28, 3), (29, 6)] {
+            let bytes = if kind == 26 { 22 } else { 4 * words };
+            assert_eq!(subobject(kind), Some(((4 + bytes).next_multiple_of(8), None)), "{kind}");
+        }
+        assert_eq!(subobject(10), Some((48, None)), "the rasterizer");
+        for kind in [30, 100, 101, 102] {
+            assert_eq!(subobject(kind), None, "{kind}");
+        }
+    }
+
     #[test]
     fn pipelines_keep_their_shaders() {
         let (vs, ps) = ([1u8, 2, 3], [4u8; 5]);
@@ -644,9 +672,21 @@ mod tests {
                 none(),
             ],
         };
+        // The whole description the head begins (the API's 0x290 bytes), the rest zero.
+        #[repr(C)]
+        struct Whole {
+            head: GraphicsHead,
+            rest: [u8; 0x290 - size_of::<GraphicsHead>()],
+        }
+        let desc = Whole { head: desc, rest: [0; 0x290 - size_of::<GraphicsHead>()] };
+        #[cfg(windows)]
+        assert_eq!(size_of::<Whole>(), size_of::<windows::Win32::Graphics::Direct3D12::D3D12_GRAPHICS_PIPELINE_STATE_DESC>());
+        let desc = std::ptr::from_ref(&desc).cast::<GraphicsHead>();
+        // SAFETY: it points at `Whole`'s head.
+        let desc = unsafe { &*desc };
         let mut p = std::ptr::null();
         assert_eq!(
-            create_graphics(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut p),
+            create_graphics(std::ptr::null(), desc, &PIPELINE_IIDS[0], &mut p),
             S_OK
         );
         assert_eq!(
@@ -655,7 +695,7 @@ mod tests {
         );
         // A second pipeline with the same pixel shader shares its container.
         let mut q = std::ptr::null();
-        create_graphics(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut q);
+        create_graphics(std::ptr::null(), desc, &PIPELINE_IIDS[0], &mut q);
         assert!(Arc::ptr_eq(
             &pipeline(p).shaders[1],
             &pipeline(q).shaders[1]
