@@ -125,3 +125,15 @@ and of the lighting.
   textures put off (`put_off 27`, `put_off_made 1`, room asked 26 refused 26). A put-off texture
   has no image; its views read null, which draws black (albedo) or unlit grey. R3 decides it
   draw by draw ("NO IMAGE" against filled images).
+- **xr94** (R3 on integration d5be2fb; one probe frame written, present 2024): the frame is the
+  beach shot (s204-s207 of that run), the character with the arms out.
+  - Pose: the character is drawn by a position-only depth mesh shader over pre-skinned
+    positions and a transform mesh shader; its bone palette buffer holds rotation rows far from
+    identity (first row -0.979 0.116 0.084 -0.061, second -0.118 -0.982 -0.019 0.022): an
+    animated skeleton, not the bind pose. The arms-out pose is the title's animation. Closed.
+  - Exposure: metering (3388.4, 6975.7, 12807.9, 0), pair (1.416e-4, -12.786, -12.744, 0): EV
+    moving toward its target -log2(6976) plus the compensation. Coherent again.
+  - No black draw in this shot. The only views without an image in the frame are the title's
+    null descriptors (resource 0, entries 0-4 of each dimension); no draw reads a put-off texture
+    here. The montage's black and grey draws are not classified by this probe; the run's
+    `put_off 13707, put_off_made 467` makes the memory cause the leading one (routed to memory).
