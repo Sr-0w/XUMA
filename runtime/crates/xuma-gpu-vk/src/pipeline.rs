@@ -273,10 +273,12 @@ pub(crate) fn bound(this: This) {
 
 /// The host pipeline of a title pipeline; `None` if one of its shaders does
 /// not translate, the host refuses it, or it is still being made (its first
-/// use starts that, see [`make`]).
+/// use starts that, see [`make`]). Always `None` in render mode
+/// (`XUMA_RENDER=1`): the render core takes its translations from its own
+/// store and reads no slot reads, so the title side translates nothing.
 #[cfg(windows)]
 pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
-    if this.is_null() {
+    if this.is_null() || crate::xuma_render() {
         return None;
     }
     make::ready(&pipeline(this).host)
@@ -284,7 +286,7 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
 
 #[cfg(windows)]
 pub(crate) fn host_pipeline_failed(this: This) -> bool {
-    !this.is_null() && make::is_failed(&pipeline(this).host)
+    !this.is_null() && !crate::xuma_render() && make::is_failed(&pipeline(this).host)
 }
 
 

@@ -8,7 +8,8 @@
 //!    `<store>/rpf-containers/containers/<stage>-<hash>.bin` and seeded into the shader store
 //!    (`vk-store seed`), once per archive (its size and time in `source.txt`).
 //! 2. **The PE side's translations** (console code to DXIL with the console resources it reads,
-//!    `xuma-gpu-vk` `shader_cache`): each container, from the cache when it is there.
+//!    `xuma-gpu-vk` `shader_cache`): each container, from the cache when it is there. Not in
+//!    render mode (`XUMA_RENDER=1`), where nothing on the title side reads them.
 //! 3. **The renderer's translations** (DXIL to SPIR-V, `vk-store warm`: translate-dir, then
 //!    dxil-probe, into the translator key's database).
 //! 4. **Pipelines** (`vk-store bake-pipelines`: every pipeline the store recorded, which is every
@@ -269,40 +270,49 @@ fn steps(title_dir: &Path) -> Result<()> {
         s.finished = true;
     });
 
-    // 2. The PE side's translations, from its cache where they are.
-    set(1, |s| s.total = files.len());
-    let (next, made, failed) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
-    let threads = std::thread::available_parallelism().map_or(8, |n| n.get());
-    std::thread::scope(|sc| {
-        for _ in 0..threads {
-            sc.spawn(|| loop {
-                let i = next.fetch_add(1, Relaxed);
-                let Some(f) = files.get(i) else { break };
-                if let Ok(bytes) = std::fs::read(f) {
-                    match xuma_hle::modules::vk_hle::d3d12x::warm_shader(&bytes) {
-                        Ok(true) => {
-                            made.fetch_add(1, Relaxed);
-                        }
-                        Ok(false) => {}
-                        Err(_) => {
-                            failed.fetch_add(1, Relaxed);
+    // 2. The PE side's translations, from its cache where they are. Not in render mode: the render
+    // core translates in step 3 and the title side reads no slot reads, so it translates nothing
+    // (xuma-gpu-vk `host_pipeline`), and a change of its cache's key costs nothing.
+    if xuma_render() {
+        set(1, |s| {
+            s.note = "render: not applicable".into();
+            s.finished = true;
+        });
+    } else {
+        set(1, |s| s.total = files.len());
+        let (next, made, failed) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
+        let threads = std::thread::available_parallelism().map_or(8, |n| n.get());
+        std::thread::scope(|sc| {
+            for _ in 0..threads {
+                sc.spawn(|| loop {
+                    let i = next.fetch_add(1, Relaxed);
+                    let Some(f) = files.get(i) else { break };
+                    if let Ok(bytes) = std::fs::read(f) {
+                        match xuma_hle::modules::vk_hle::d3d12x::warm_shader(&bytes) {
+                            Ok(true) => {
+                                made.fetch_add(1, Relaxed);
+                            }
+                            Ok(false) => {}
+                            Err(_) => {
+                                failed.fetch_add(1, Relaxed);
+                            }
                         }
                     }
-                }
-                if i % 32 == 0 {
-                    set(1, |s| {
-                        s.done = i;
-                        s.note = format!("{} translated now, {} not translatable", made.load(Relaxed), failed.load(Relaxed));
-                    });
-                }
-            });
-        }
-    });
-    set(1, |s| {
-        s.done = s.total;
-        s.note = format!("{} translated now, {} not translatable", made.load(Relaxed), failed.load(Relaxed));
-        s.finished = true;
-    });
+                    if i % 32 == 0 {
+                        set(1, |s| {
+                            s.done = i;
+                            s.note = format!("{} translated now, {} not translatable", made.load(Relaxed), failed.load(Relaxed));
+                        });
+                    }
+                });
+            }
+        });
+        set(1, |s| {
+            s.done = s.total;
+            s.note = format!("{} translated now, {} not translatable", made.load(Relaxed), failed.load(Relaxed));
+            s.finished = true;
+        });
+    }
 
     // 3 and 4: vk-store, its progress read from its output.
     let store_step = |args: &[&str], steps: &[(usize, usize, &'static str)]| -> Result<String> {

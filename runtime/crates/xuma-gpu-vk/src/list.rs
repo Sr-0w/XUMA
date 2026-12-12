@@ -905,7 +905,8 @@ pub(crate) extern "system" fn execute_indirect(
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
         with_state(this, |s| ran = s.execute_indirect(kind));
     }
-    if ran {
+    // (Render mode: no slot reads for any indirect execution, none is "without" them.)
+    if ran || crate::xuma_render() {
         return;
     }
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

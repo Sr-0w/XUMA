@@ -52,10 +52,26 @@ pub fn compute_wave(w: Option<Waves>) -> u32 {
     }
 }
 
+/// The traversal loops a translation keeps on the software walk: its meta's `ray_queries.found`
+/// beyond `ray_queries.lifted`, both kinds.
+fn software_loops(meta: &serde_json::Value) -> u64 {
+    let q = &meta["ray_queries"];
+    let sum = |k: &str| q[k].as_array().into_iter().flatten().filter_map(|v| v.as_u64()).sum::<u64>();
+    sum("found").saturating_sub(sum("lifted"))
+}
+
 /// Parses a meta and its SPIR-V into a translation.
 pub fn parse(meta: &[u8], spirv_bytes: &[u8], push_base: u32) -> Result<Translation, String> {
     let m: serde_json::Value = serde_json::from_slice(meta).map_err(|e| format!("meta: {e}"))?;
     let stage_name = m["stage"].as_str().ok_or("meta: no stage")?;
+    // With hardware RT every traversal loop is lifted to a ray query: a loop left on the software
+    // walk would read console structures nobody writes (the title's builder is not called). A
+    // rule-32 error, never a silent fallback (as the title side's translator said it, xuma-gpu-vk
+    // hwrt `note_translation`, which does not run in render mode).
+    let software = software_loops(&m);
+    if software > 0 && umem::hw_rt_requested() {
+        umem::loud::fail("xuma-render: a translation keeps traversal loops on the software walk (no software fallback: its rays would read console structures nobody writes)", || format!("{stage_name} translation, {software} software loops, ray_queries {}", m["ray_queries"]));
+    }
     let stage = stage_of(stage_name).ok_or_else(|| format!("meta: stage {stage_name} unknown"))?;
     let num = |v: &serde_json::Value, what: &str| v.as_u64().map(|x| x as u32).ok_or_else(|| format!("meta: {what} is not a number"));
     let mut user_words = Vec::new();
@@ -120,6 +136,14 @@ pub fn parse(meta: &[u8], spirv_bytes: &[u8], push_base: u32) -> Result<Translat
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn software_loops_are_the_found_ones_not_lifted() {
+        let m = |v: serde_json::Value| software_loops(&v);
+        assert_eq!(m(serde_json::json!({})), 0, "no ray queries");
+        assert_eq!(m(serde_json::json!({"ray_queries": {"found": [2, 1], "lifted": [2, 1]}})), 0, "all lifted");
+        assert_eq!(m(serde_json::json!({"ray_queries": {"found": [3, 1], "lifted": [2, 0]}})), 2);
+    }
     use super::*;
 
     /// Offline check of a translation store (`XUMA_TR_DB=<db/tr-<key>.sqlite>`; nothing without

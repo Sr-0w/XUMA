@@ -428,6 +428,10 @@ impl State {
     }
 
     pub(crate) fn draw(&mut self) {
+        // Render mode: no slot reads, so no draw read or dropped here (`xuma_render`).
+        if crate::xuma_render() {
+            return;
+        }
         if self.prepare_for(false) {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         } else {
@@ -436,6 +440,9 @@ impl State {
     }
 
     pub(crate) fn draw_indexed(&mut self) {
+        if crate::xuma_render() {
+            return;
+        }
         // Indexed rectangles are drawn by the rectangle geometry stage alone: without it, the
         // draw reads no slots.
         let lost = self.topology == RECTANGLES && !self.completes_rects();
@@ -450,6 +457,9 @@ impl State {
     }
 
     pub(crate) fn dispatch(&mut self) {
+        if crate::xuma_render() {
+            return;
+        }
         // The ray-tracing structure builder's dispatches read no slots here (`pipeline::of_builder`).
         if crate::pipeline::is_builder(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -473,6 +483,9 @@ impl State {
     }
 
     pub(crate) fn dispatch_mesh(&mut self) {
+        if crate::xuma_render() {
+            return;
+        }
         if self.prepare_for(true) {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         } else {
