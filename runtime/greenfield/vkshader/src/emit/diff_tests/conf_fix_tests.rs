@@ -311,3 +311,181 @@ fn doubles_multiply_and_add() {
         }
     }
 }
+
+// ---- Instructions the store's programs have and no test had run ----
+// (the census of `conf_store_tests::the_corpus_against_a_store`: these were lowered without any
+// test executing them; each is run here against a reference computed on the CPU.)
+
+/// `x` as a 16-bit float rounded toward zero (`v_cvt_pkrtz_f16_f32`: a finite value past the
+/// largest half stays the largest half).
+fn f16_toward_zero(x: f32) -> u16 {
+    let bits = x.to_bits();
+    let (sign, ax) = ((bits >> 16) as u16 & 0x8000, bits & 0x7FFF_FFFF);
+    if ax > 0x7F80_0000 {
+        return sign | 0x7E00;
+    }
+    if ax == 0x7F80_0000 {
+        return sign | 0x7C00;
+    }
+    if ax >= 0x4780_0000 {
+        return sign | 0x7BFF;
+    }
+    if ax >= 0x3880_0000 {
+        return sign | ((ax - 0x3800_0000) >> 13) as u16;
+    }
+    let shift = 126 - (ax >> 23);
+    if shift > 24 {
+        return sign;
+    }
+    sign | (((ax & 0x7F_FFFF) | 0x80_0000) >> shift) as u16
+}
+
+/// `v_cvt_f32_ubyte2`/`3` (a byte of a dword as a float), `v_cvt_pkrtz_f16_f32` (two floats
+/// packed as halves, rounded toward zero), `v_fmaak_f32` (a fused multiply-add with a literal).
+#[test]
+fn bytes_to_floats_packed_halves_and_a_fused_literal() {
+    let mut words = UAV.to_vec();
+    words.extend([
+        0x7E02_2600, // v_cvt_f32_ubyte2 v1, s0
+        0x7E04_2800, // v_cvt_f32_ubyte3 v2, s0
+        0x7E0E_0202, // v_mov_b32 v7, s2
+        0x5E06_0E01, // v_cvt_pkrtz_f16_f32 v3, s1, v7
+        0x5A08_0E01,
+        0xBF80_0000, // v_fmaak_f32 v4, s1, v7, -1.0
+        0x340C_0084, // v_lshlrev_b32 v6, 4, v0
+        0xE078_1000,
+        0x8003_0106, // buffer_store_dwordx4 v[1:4], v6, s[12:15], 0 offen
+        0xBF81_0000, // s_endpgm
+    ]);
+    let shader = compute(&words, &[(ResourceType::Uav, 0)]);
+    let backends = Backends::and_vulkan(&shader, &[("hardware", false)], Refused::Fails);
+    let step = 1.0 + 1.0 / 4096.0;
+    let mut wrong = Vec::new();
+    for (bytes, a, b) in [
+        (0x1234_5678u32, 1.5f32, -2.25f32),
+        (0xFF00_80FF, step, step), // the product's last bit is lost unless the multiply-add is fused
+        (0x00FF_0000, 65519.9, 1.000_1),
+        (0x8000_0001, 1e-6, -3.3e-7),
+        (0, 123_456.7, 0.333_333_34),
+        (0xABCD_EF01, -0.1, 1e10),
+    ] {
+        let want = [((bytes >> 16) & 0xFF) as f32, (bytes >> 24) as f32].map(f32::to_bits);
+        let packed = u32::from(f16_toward_zero(a)) | u32::from(f16_toward_zero(b)) << 16;
+        let fused = a.mul_add(b, -1.0).to_bits();
+        for (label, out) in backends.each(&Dispatch { roots: vec![(0, Root::Constants(vec![bytes, a.to_bits(), b.to_bits(), 0, 0]))], views: &[View::RawUav(32)], samplers: &[], groups: [1, 1, 1] }) {
+            let got = &out[0][..4];
+            if got != [want[0], want[1], packed, fused] {
+                wrong.push(format!("{label}: {bytes:#x}, {a:e}, {b:e}: {got:x?}, want {:x?}", [want[0], want[1], packed, fused]));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// `v_cmpx_lg_f32`, `_eq_`, `_ge_`, `_le_`, `_neq_` (compares that narrow EXEC) and `v_cmp_le_i32`.
+/// Lane t holds t - 3; each compare is of `s1` against it (`s1 OP lane`), and a lane the compare
+/// keeps writes 1. `s1` a number, a number no lane holds, a NaN.
+#[test]
+fn float_compares_that_narrow_exec() {
+    let narrowed = |op: u32, v: u32| {
+        [
+            0xBE87_037E,                       // s_mov_b32 s7, exec_lo
+            0x7C00_0C01 | op << 17,            // v_cmpx_<op>_f32 exec, s1, v6
+            0x7E00_0281 | v << 17,             // v_mov_b32 v<v>, 1
+            0xBEFE_0307,                       // s_mov_b32 exec_lo, s7
+        ]
+    };
+    let mut words = UAV.to_vec();
+    words.extend([
+        0x7E0C_0D00, // v_cvt_f32_u32 v6, v0
+        0x060C_0CFF,
+        0xC040_0000, // v_add_f32 v6, -3.0, v6
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0x7E04_0280, // v_mov_b32 v2, 0
+        0x7E06_0280, // v_mov_b32 v3, 0
+        0x7E08_0280, // v_mov_b32 v4, 0
+        0x7E0A_0280, // v_mov_b32 v5, 0
+        0x7E10_0281, // v_mov_b32 v8, 1
+    ]);
+    for (op, v) in [(0x15, 1), (0x12, 2), (0x16, 3), (0x13, 4), (0x1D, 5)] {
+        words.extend(narrowed(op, v));
+    }
+    words.extend([
+        0x7D06_0002, // v_cmp_le_i32 vcc, s2, v0
+        0x0212_1080, // v_cndmask_b32 v9, 0, v8, vcc
+        0x7E14_0209 | 256, // v_mov_b32 v10, v9
+        0x7E12_0305, // v_mov_b32 v9, v5 (the fifth compare's lanes)
+        0x340C_0085, // v_lshlrev_b32 v6, 5, v0
+        0xE078_1000,
+        0x8003_0106, // buffer_store_dwordx4 v[1:4], v6, s[12:15], 0 offen
+        0xE074_1010,
+        0x8003_0906, // buffer_store_dwordx2 v[9:10], v6, s[12:15], 0 offen offset:16
+        0xBF81_0000, // s_endpgm
+    ]);
+    let shader = compute(&words, &[(ResourceType::Uav, 0)]);
+    let backends = Backends::and_vulkan(&shader, &[("hardware", false)], Refused::Fails);
+    let mut wrong = Vec::new();
+    for (a, k) in [(1.0f32, 3i32), (-3.0, -1), (0.5, 100), (f32::NAN, 0), (4.0, 7), (f32::INFINITY, i32::MIN)] {
+        for (label, out) in backends.each(&Dispatch { roots: vec![(0, Root::Constants(vec![0, a.to_bits(), k as u32, 0, 0]))], views: &[View::RawUav(64)], samplers: &[], groups: [1, 1, 1] }) {
+            for t in 0..8usize {
+                let x = t as f32 - 3.0;
+                // lg: ordered and different; neq: not equal, a NaN included.
+                let want = [a < x || a > x, a == x, a >= x, a <= x, a != x, k <= t as i32].map(u32::from);
+                let got = &out[0][8 * t..8 * t + 6];
+                if got != want {
+                    wrong.push(format!("{label}: {a:e} against {x}, {k} against {t}: {got:?}, want {want:?} (lg, eq, ge, le, neq, le_i32)"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// `s_cmp_gt_i32`, `s_cmp_lt_i32`, `s_cmp_le_u32`, `s_cmp_eq_u64` (into SCC, read by
+/// `s_cselect_b32`) and `s_bfm_b32` (a mask of `s0` bits shifted left by `s1`).
+#[test]
+fn scalar_compares_and_a_bit_field_mask() {
+    let mut words = UAV.to_vec();
+    words.extend([
+        0xBF02_0100, // s_cmp_gt_i32 s0, s1
+        0x8505_8081, // s_cselect_b32 s5, 1, 0
+        0xBF04_0100, // s_cmp_lt_i32 s0, s1
+        0x8506_8081, // s_cselect_b32 s6, 1, 0
+        0xBF0B_0100, // s_cmp_le_u32 s0, s1
+        0x8507_8081, // s_cselect_b32 s7, 1, 0
+        0xBF12_0200, // s_cmp_eq_u64 s[0:1], s[2:3]
+        0x8508_8081, // s_cselect_b32 s8, 1, 0
+        0x9209_0100, // s_bfm_b32 s9, s0, s1
+        0x7E02_0205, // v_mov_b32 v1, s5
+        0x7E04_0206, // v_mov_b32 v2, s6
+        0x7E06_0207, // v_mov_b32 v3, s7
+        0x7E08_0208, // v_mov_b32 v4, s8
+        0x7E0A_0209, // v_mov_b32 v5, s9
+        0x340C_0085, // v_lshlrev_b32 v6, 5, v0
+        0xE078_1000,
+        0x8003_0106, // buffer_store_dwordx4 v[1:4], v6, s[12:15], 0 offen
+        0xE070_1010,
+        0x8003_0506, // buffer_store_dword v5, v6, s[12:15], 0 offen offset:16
+        0xBF81_0000, // s_endpgm
+    ]);
+    let shader = compute(&words, &[(ResourceType::Uav, 0)]);
+    let backends = Backends::and_vulkan(&shader, &[("hardware", false)], Refused::Fails);
+    let mut wrong = Vec::new();
+    for k in [[5u32, 3, 5, 3], [3, 5, 3, 6], [0xFFFF_FFFF, 1, 0xFFFF_FFFF, 1], [0x8000_0000, 0x7FFF_FFFF, 0, 0], [7, 7, 7, 7], [33, 40, 33, 41], [0, 31, 0, 31]] {
+        let want = [
+            u32::from((k[0] as i32) > k[1] as i32),
+            u32::from((k[0] as i32) < k[1] as i32),
+            u32::from(k[0] <= k[1]),
+            u32::from(k[0] == k[2] && k[1] == k[3]),
+            ((1u32 << (k[0] & 31)) - 1) << (k[1] & 31),
+        ];
+        let mut roots = k.to_vec();
+        roots.push(0);
+        for (label, out) in backends.each(&Dispatch { roots: vec![(0, Root::Constants(roots.clone()))], views: &[View::RawUav(64)], samplers: &[], groups: [1, 1, 1] }) {
+            if out[0][..5] != want {
+                wrong.push(format!("{label}: {k:x?}: {:x?}, want {want:x?} (gt_i32, lt_i32, le_u32, eq_u64, bfm)", &out[0][..5]));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

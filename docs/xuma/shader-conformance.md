@@ -112,6 +112,117 @@ there is not run on the GPU (a device lost on the GPU is lost for every process 
 | `vulkan` | the translation with vkback's host conventions, through dxil-spirv | the Vulkan test host (`vkback::shtest`): the chain a run uses |
 | `d3d12` | the translation with the D3D12 host's conventions | D3D12, hardware adapter (and WARP first) |
 
-Not covered by this suite yet: graphics stages on Vulkan (the existing `diff_tests` draw pixel,
-vertex and mesh cases on D3D12 only), the direct-descriptor mode's tables (`direct_index`, the
-placed table), ray queries. See "Remaining".
+## Results (2026-12-12, RX 7800 XT, console compiler of 2026, 24 to 49 s a run)
+
+96 cases, 8,203 console instructions of 269 different names, 1,776,384 words compared per backend.
+
+| Family | Cases | What | Vulkan | D3D12 |
+|---|---|---|---|---|
+| `float` | 14 | IEEE arithmetic on every pair of edge values, roundings, roots, exponentials, trigonometry, vectors, comparisons, the non-strict forms | 14 equal | 14 equal |
+| `int` | 11 | arithmetic, division, shifts, bit counts, 64-bit and 16-bit integers, bit fields, selects | 11 | 11 |
+| `conv` | 9 | float to integer and back, halves (bits, exact arithmetic, rounding), doubles, bit casts, minimum precision | 9 | 9 |
+| `flow` | 16 | per-lane branches and loops, switches, breaks, nested loops, early returns, uniform branches, loads and stores in loops, local arrays | 16 | 16 |
+| `wave` | 9 | reductions, prefixes, lane reads (constant, uniform, per lane), ballots, quads, under branches and in loops, products | 8, 1 refused (known) | 8, 1 refused |
+| `mem` | 17 | raw, structured, typed and constant buffers, reads and stores past the end, shared memory (also structures, 16-bit), atomics (shared, buffer, texture), constant tables, sizes | 17 | 15, 2 known (test host) |
+| `tex` | 9 | loads, point and linear sampling, address modes, gradients, gathers, comparison sampling and gathers, cubes, textures and samplers picked per thread | 9 | 9 |
+| `desc` | 2 | buffers and textures picked per thread from a table, their sizes | 2 | 2 |
+| `spill` | 2 | root signatures past the 16 user-data registers | 2 | 2 |
+| `rt` | 7 | ray queries from the console's traversal source: translated only | 7 translated, 0 of 8 loops lifted (known) | - |
+
+The crate's other tests after the fixes (410 with the suite's): 392 pass, 11 ignored tools; the
+three that fail did before this branch with the current console compiler (below, "Open").
+
+### Coverage of the title's console instructions
+
+`the_corpus_against_a_store` on the local store (25,945 containers, 44.0 million instructions of
+412 names): the corpus's console code has 242 of the names, 93.2 % of the instructions by count;
+with the hand-written tests of the crate (every instruction a test lowers, `XUMA_CONF_SEEN`) 323
+of the 412 names, 98.5 % of the instructions. The 22 names with 1,000 instructions or more that no
+test ran were listed by the tool; `conf_fix_tests.rs` now runs `v_cvt_f32_ubyte2/3`,
+`v_cvt_pkrtz_f16_f32`, `v_fmaak_f32`, `v_cmpx_{lg,eq,ge,le,neq}_f32`, `v_cmp_le_i32`,
+`s_cmp_{gt,lt}_i32`, `s_cmp_le_u32`, `s_cmp_eq_u64`, `s_bfm_b32` against CPU references. Still
+run by no test: `s_buffer_load_dwordx2`, `buffer_load_format_xyz`, `buffer_store_format_xyzw`,
+`tbuffer_load_format_xyz`, `image_sample_b`, `v_cvt_pk_u8_f32`, `v_interp_p1ll_f16` (pixel
+stage).
+
+## Translation errors found and fixed
+
+Each has a regression test written by hand (no fixture): `diff_tests/conf_fix_tests.rs` unless
+said.
+
+| # | Error | Root cause | Fix | Test |
+|---|---|---|---|---|
+| 1 | Every program of a root signature past 16 user-data dwords refused; one reading a spilled root view and a group id would have mixed them | The console keeps the parameters below index 16 in registers and spills the rest; the group ids follow the user registers (s15, s16) and a spilled dword's entry value was named by its index (s16) | A spilled dword's entry register is 8 above its index (`spill::entry_sgpr`); `is_spilled` (root views by address) only when no parameter is in a register | `spill.rs` `a_spilled_dword_is_never_a_system_registers`; `spill` family |
+| 2 | Device lost (D3D12 and Vulkan) by a constant-buffer load | A constant buffer read at a per-lane index under EXEC loads in every host lane; a lane left out indexed with what its register held (loaded data after a loop); a root constant buffer has no bound | Such a lane reads row 0 (one select per guarded load) | `a_masked_constant_buffer_load_does_not_index_with_a_lane_left_out`; `mem/constant buffers` |
+| 3 | 16-bit float results one step low | The console rounds 16-bit results to nearest even; the host's `f32tof16` rounds toward zero (AMD, NVIDIA); the exact rounding was an off-by-default switch | Always the exact rounding (`f16_nearest`) for `v_cvt_f16_f32`, 16-bit arithmetic, packed forms, `v_fma_mix*_f16`, 16-bit interpolation; `BOXON_F16_NEAREST` removed | `a_float_converts_to_16_bits_to_nearest_even`, `wave64_tests::a_16_bit_sum_rounds_to_nearest`; `conv` halves |
+| 4 | `WaveReadLaneAt` with a per-lane index read 0 in half the lanes | The console's loop for it reads lanes that left the loop (`v_readlane` ignores EXEC); `scalar_splits` takes such a loop wave-wide, but a loop of one block had an empty region (a block post-dominates itself) | The closing block is in its loop's region (`lane_regions`) | `a_lane_read_in_a_loop_reads_lanes_that_left_it`; `wave/prefixes and lanes` |
+
+Console code that was refused and now translates: 64-bit float arithmetic, conversions and
+compares (`doubles_multiply_and_add`, `conv/doubles`); `image_sample_d_o`, `image_sample_c_lz_o`,
+`image_gather4_c_lz(_o)`; a cube's size from its descriptor; `WaveActiveProduct`; the float
+exclusive prefix sum.
+
+Every one of these changes translations: **the translator's version must be bumped at
+integration** (it is not on this branch).
+
+### Effect on the store's translations
+
+STORE_EFFECT
+
+## Ray queries
+
+The seven `rt` cases are the console's own traversal source (short stack, 64-lane waves) compiled
+by the console compiler around a query: closest hit, shadow ray, committed attributes, culling
+with a mask from a constant, candidates accepted by the shader, two queries, a query in a branch.
+The lifter (`emit/rayquery.rs`) **finds all 8 loops and lifts none**: "cannot determine instance
+mask in kind==6 block" (4 cases), "multiple global_load_dwordx4 inside BVH loop", "cannot
+determine TMin in triangle block", "tlas_base_lo has no def". The programs translate with the
+software walk (`intersect.rs`). So the lifter is not wrong on these, it is specific: its forms
+are those of the title's programs (another revision of the traversal source and compiler). What
+this says for a second title, or a title update built with a newer kit: hardware ray tracing
+falls back to the software walk, which needs the console's structures in memory.
+
+Not done: running a lifted query against the same query on the PC. It needs acceleration
+structures in both test hosts (a host top level built from the triangles, keyed by the console
+structure's address in the tables the lifted code probes; the D3D12 side's DXR 1.1 structure):
+see "Remaining".
+
+## Open
+
+* `wave/prefix products`: the console compiler's product prefix (a parallel-prefix network with
+  `v_permlane16`, lane writes) is not followed by the whole-wave simulation: refused.
+* The D3D12 test host binds structured views where the D3D12 lowering reads a raw view's size
+  (two `mem` cases, D3D12 only; the Vulkan chain is right).
+* `diff_tests` with the current console compiler (they passed with the 2020 one, and failed
+  before this branch's changes): `translated_compute_matches_pc` stops at a case that needs the
+  stride table on D3D12 (the suite's runner gives it); `translated_shaders_draw_as_pc_ones`: "the
+  primitive id" in a pixel program is not supported; `translated_mesh_shaders_draw_as_pc_ones`:
+  "grid through shared memory" draws part of its triangles (not triaged: a mesh program with a
+  loop, barriers and shared memory).
+* Samples with implicit derivatives outside a pixel program read level 0 (`lower.rs`, a
+  documented shortcut; 730 compute programs of the title): the console takes them from
+  neighbouring lanes. Not tested here (the test textures have one level).
+* The console compiler itself: it does not finish unrolling one loop with `break` and
+  `continue` (the case uses `[loop]`), and stops on an internal error with one mix of shared
+  memory atomics (the case avoids it).
+
+## Remaining
+
+1. Graphics stages on the Vulkan chain (the draw cases run on D3D12 only).
+2. The direct-descriptor mode (`BOXON_DIRECT_DESC`): records in title memory, the entries
+   table, constants by address, the placed table (`direct_index`): the Vulkan test host needs the
+   tables; the corpus's `desc` and `mem` families are the cases to run there.
+3. Ray queries executed (above), then the equivalence of the title's lifted loops.
+4. 16-bit float results cost about 25 host operations each (error 3). The cheap exact form is a
+   native 16-bit conversion where the host's is proven to round to nearest (a probe at device
+   creation), else this one.
+5. Mips, arrays, 3D and integer textures in the test hosts (level queries, derivatives in
+   compute).
+
+## Coordination
+
+This branch is the only one that changes the translator (`runtime/greenfield/vkshader`); the main
+agent integrates it and bumps the translator's version. Changes outside the translator on this
+branch: `xuma-gpu-vk/src/shader_cache.rs` (the removed switch's name leaves the cache key's list)
+and `tools/policy/toggles.txt` (its line). A translator change another branch needs is asked for
+here.
