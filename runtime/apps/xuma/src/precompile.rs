@@ -136,7 +136,7 @@ fn warm_child(ui: usize, force: bool) -> Result<String> {
                 s.total = total;
                 s.note = "compiling into the render core's pipeline cache".into();
             });
-        } else if line.starts_with("xuma-warm: done") || line.starts_with("xuma-warm: cache part") {
+        } else if line.starts_with("xuma-warm: done") || line.starts_with("xuma-warm: cache part") || line.starts_with("xuma-warm: timeline") {
             if !summary.is_empty() {
                 summary.push_str("\n");
             }
