@@ -1,4 +1,4 @@
-//! Compiles the render core's shaders (shaders/*.comp, *.vert) to SPIR-V in OUT_DIR; the code
+//! Compiles the render core's shaders (shaders/*.comp, *.vert, *.frag) to SPIR-V in OUT_DIR; the code
 //! includes them (`include_bytes!(concat!(env!("OUT_DIR"), "/<name>.spv"))`). Needs glslc
 //! (shaderc), named by `GLSLC` or found on the path.
 use std::path::Path;
@@ -14,6 +14,7 @@ fn main() {
         let stage = match p.extension().and_then(|x| x.to_str()) {
             Some("comp") => "-fshader-stage=compute",
             Some("vert") => "-fshader-stage=vertex",
+            Some("frag") => "-fshader-stage=fragment",
             _ => continue,
         };
         println!("cargo:rerun-if-changed={}", p.display());
