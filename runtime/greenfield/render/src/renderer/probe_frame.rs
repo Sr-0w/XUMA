@@ -387,9 +387,12 @@ impl Renderer {
     }
 }
 
-/// Records of a table read for its buffer views: a draw's (as its trace) and a dispatch's.
-const DRAW_RECORDS: u32 = 16;
-const DISPATCH_RECORDS: u32 = 16;
+/// Records of a table read for its buffer views: a draw's and a dispatch's. A program reads a
+/// table's record k at handle + 32 k with no bound but its own declarations (a skinning
+/// dispatch's outputs are records 24 and 25), so 16 left programs' later views, and their
+/// unordered writes, out of the watch and its write log ("last writer: none").
+const DRAW_RECORDS: u32 = 64;
+const DISPATCH_RECORDS: u32 = 64;
 
 impl Renderer {
     /// The title's stores the page guards saw (a `WRITTEN` batch at stream position `seq`), kept
@@ -627,7 +630,7 @@ impl Renderer {
             for (&s, &a) in roots {
                 self.ask_at_draw(at, ix, format!("e{execute} list {list_id:#x} call {ix} rv{s} {a:#x}+{ROOT_BYTES:#x}"), a, ROOT_BYTES);
             }
-            lines.extend(self.watch_reads_at(at, execute, list_id, ix, &views, heap, &shaders, &mut ranges));
+            lines.extend(self.watch_reads_at(at, execute, list_id, ix, &views, tables, heap, &shaders, &mut ranges));
             let watch = &mut self.pixprobe.watch;
             watch.lines.extend(lines.into_iter().take(WATCH_LINES.saturating_sub(watch.lines.len())));
             for r in ranges {
@@ -770,7 +773,7 @@ impl Renderer {
     /// table views `views` (root table slot, view): lines; each indexed range is also followed to
     /// the frame's end and the next frame (`ranges`) and copied on the GPU at the draw.
     #[allow(clippy::too_many_arguments)]
-    fn watch_reads_at(&mut self, at: (u32, bool), execute: u64, list_id: u64, ix: u32, views: &[(u32, BufView)], heap: Option<u64>, shaders: &str, ranges: &mut Vec<(u64, usize, Vec<u8>)>) -> Vec<String> {
+    fn watch_reads_at(&mut self, at: (u32, bool), execute: u64, list_id: u64, ix: u32, views: &[(u32, BufView)], tables: &std::collections::BTreeMap<u32, u64>, heap: Option<u64>, shaders: &str, ranges: &mut Vec<(u64, usize, Vec<u8>)>) -> Vec<String> {
         use crate::probe::IndexedInto;
         let (dwords, indexed) = watch_reads();
         let view = |t: crate::probe::TableView| views.iter().find(|(s, v)| *s == t.table && v.index == t.index).map(|(_, v)| v.range);
@@ -790,7 +793,19 @@ impl Renderer {
             let name = format!("t{}[{}] dword {}+{}", d.view.table, d.view.index, d.dword, d.count);
             out.push(match read(d) {
                 Some(w) => format!("{head} {name}: {}", w.iter().map(|&x| format!("{x:#x} ({})", x as i32)).collect::<Vec<_>>().join(" ")),
-                None => format!("{head} {name}: not read (no such view, or past its end, or unreadable)"),
+                None => {
+                    // Not a buffer view of the table: the record's own words, as the program reads them.
+                    let raw = tables.get(&d.view.table).map(|&h| {
+                        let mut b = [0u8; 32];
+                        let at = h + 32 * u64::from(d.view.index);
+                        if crate::selfread::read(at, &mut b) {
+                            format!("record at {at:#x}: {}", crate::probe::dword_rows(&b))
+                        } else {
+                            format!("record at {at:#x} unreadable")
+                        }
+                    });
+                    format!("{head} {name}: not read (no buffer view there, or past its end); {}", raw.unwrap_or_else(|| "no such table".to_owned()))
+                }
             });
         }
         let mut writes = Vec::new();
