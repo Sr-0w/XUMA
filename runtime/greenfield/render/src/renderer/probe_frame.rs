@@ -38,6 +38,8 @@ pub(super) struct ProbeFrame {
 struct Watch {
     log: Vec<WriteRec>,
     lines: Vec<String>,
+    /// Watched calls with lines so far, by pipeline (`WATCH_CALLS`).
+    calls: std::collections::HashMap<u64, u32>,
     /// Title address, bytes read, those bytes at the draw.
     ranges: Vec<(u64, usize, Vec<u8>)>,
     /// After a probe frame: its Present, its file, the views and their bytes at its end through
@@ -69,7 +71,11 @@ type NextReads = Vec<(u64, usize, Option<Vec<u8>>, Option<Vec<u8>>)>;
 
 /// Writes kept in one probe frame, watched lines and ranges.
 const WRITES: usize = 200_000;
-const WATCH_LINES: usize = 2000;
+const WATCH_LINES: usize = 8000;
+/// Watched calls of one pipeline given lines in a probe frame: a program dispatched hundreds of
+/// times (skinning) took the whole line budget before the mesh draws that read its output.
+/// Its later calls still join the write log.
+const WATCH_CALLS: u32 = 8;
 const WATCH_RANGES: usize = 256;
 /// Bytes read of each watched range: 12 float4 (4 bones of 3 rows, in a palette).
 const WATCH_BYTES: u64 = 192;
@@ -592,7 +598,12 @@ impl Renderer {
         let views: Vec<(u32, BufView)> = tables.iter().flat_map(|(&t, &h)| self.table_buffers(h, DRAW_RECORDS).into_iter().map(move |v| (t, v))).collect();
         let shaders = self.shader_names(pipeline);
         let execute = self.counts.executes;
-        if self.sources.get(&pipeline).is_some_and(|s| crate::probe::watched(watch_filter(), &s.shaders)) {
+        let first_calls = {
+            let n = self.pixprobe.watch.calls.entry(pipeline).or_default();
+            *n += 1;
+            *n <= WATCH_CALLS
+        };
+        if first_calls && self.sources.get(&pipeline).is_some_and(|s| crate::probe::watched(watch_filter(), &s.shaders)) {
             const ROOT_BYTES: u64 = 0x80;
             let named = views
                 .iter()
