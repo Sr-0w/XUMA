@@ -138,14 +138,20 @@ impl Renderer {
 
     /// The textures put off for want of room (images.rs `put_off`) made where memory came back,
     /// and adopted (registered, filled) with this submission: before its copies settle. The
-    /// room the ones still put off need is let go now (room.rs: whole blocks emptied), so it is
-    /// back once the GPU passed this submission, and they are made at the next one.
+    /// room the ones still put off need is let go now (room.rs: blocks emptied, room inside
+    /// blocks), so it is back once the GPU passed this submission, and they are made at the next
+    /// one. While the room of the last plan is on its way, the ask waits for the next plan.
     pub(super) fn retry_put_off(&mut self) {
         self.images.retry_put_off(&self.g);
         self.adopt_named();
         let wanted = self.images.take_room_wanted();
-        if wanted > 0 {
-            self.let_go(wanted as i64);
+        if wanted.is_empty() {
+            return;
+        }
+        if self.let_go(wanted) {
+            self.images.room_planned(self.room_stats.drain_until);
+        } else {
+            self.images.want_again(wanted);
         }
     }
 
@@ -156,6 +162,9 @@ impl Renderer {
         let (made, errors) = self.images.take_named();
         for id in made {
             self.texture_adopted(id);
+            // What named it while it was put off: view-table entries, placed records.
+            self.entries_waiting_for(id);
+            self.placed_made(id);
         }
         for e in errors {
             self.counts.images_failed += 1;

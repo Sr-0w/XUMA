@@ -340,6 +340,24 @@ impl FreeList {
         self.by_size.last().map_or(0, |&(n, _)| n)
     }
 
+    /// The largest free range there would be once the taken ranges `extra` (`(at, size)`, each
+    /// wholly taken now) were given back. Nothing changes.
+    pub fn largest_with(&self, extra: &[(u64, u64)]) -> u64 {
+        let mut all: Vec<(u64, u64)> = self.by_at.iter().map(|(&a, &n)| (a, n)).chain(extra.iter().copied()).collect();
+        all.sort_unstable();
+        let (mut best, mut run) = (0u64, None::<(u64, u64)>);
+        for (a, n) in all {
+            run = match run {
+                Some((s, e)) if a <= e => Some((s, e.max(a + n))),
+                _ => Some((a, a + n)),
+            };
+            if let Some((s, e)) = run {
+                best = best.max(e - s);
+            }
+        }
+        best
+    }
+
     /// Gives `[at, at + size)` back. A range not wholly allocated (a double free, or past the
     /// chunk) is refused: false.
     pub fn free(&mut self, at: u64, size: u64) -> bool {

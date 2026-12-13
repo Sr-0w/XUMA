@@ -261,11 +261,11 @@ impl Renderer {
         }
     }
 
-    /// The placed record `(w0, w1)` (a texture view of description `resource` and view words
-    /// `rest` at `address`) when it lies over a texture the GPU writes: true when the record is
-    /// served here (made, or counted as not made); false when it is an ordinary placed texture.
-    pub(super) fn placed_alias(&mut self, w0: u32, w1: u32, unordered: bool, resource: &[u32; 14], rest: &[u32; 14], address: u64) -> bool {
-        let Some(rd) = super::placed::parse_resource(resource) else { return false };
+    /// The texture the GPU writes (or the shared copy of one) a placed view at `address` of
+    /// description `resource` shows, and the view's description: `None` when it shows none
+    /// (made from title memory instead). Shared by placed records and view-table entries.
+    pub(super) fn alias_target(&mut self, unordered: bool, resource: &[u32; 14], rest: &[u32; 14], address: u64) -> Option<(u64, [u32; 10])> {
+        let rd = super::placed::parse_resource(resource)?;
         let target = match self.aliases.over(address, &rd) {
             Over::Nothing => match self.aliases.copy_over(address, &rd, super::held::first_level(unordered, rest)) {
                 Some(id) => {
@@ -274,12 +274,12 @@ impl Renderer {
                     self.images.ensure(&self.g, id);
                     id
                 }
-                None => return false,
+                None => return None,
             },
             Over::Mismatch(id) if id & super::placed::PLACED_ID != 0 => {
                 self.aliases.stats.mismatched_placed += 1;
                 self.back_reader(id);
-                return false;
+                return None;
             }
             Over::Mismatch(id) => {
                 self.aliases.stats.mismatched += 1;
@@ -287,7 +287,7 @@ impl Renderer {
                 self.aliases.first_mismatch.get_or_insert_with(|| format!("view at {address:#x} {rd:?} over texture {id:#x} {:?}", images.get(id).map(|i| i.info.desc)));
                 // Its texture is made from title memory: the written texture is kept there (back.rs).
                 self.back_reader(id);
-                return false;
+                return None;
             }
             Over::Alias(id) => id,
         };
@@ -295,7 +295,7 @@ impl Renderer {
         if self.images.get(target).is_none_or(|i| i.depth) {
             self.aliases.stats.mismatched += 1;
             self.aliases.first_mismatch.get_or_insert_with(|| format!("view at {address:#x} {rd:?} over depth or missing texture {target:#x}"));
-            return false;
+            return None;
         }
         // The view's format: its own, else its resource description's (the texture's image has
         // another one).
@@ -304,6 +304,14 @@ impl Renderer {
         if desc[0] == 0 {
             desc[0] = rd.format;
         }
+        Some((target, desc))
+    }
+
+    /// The placed record `(w0, w1)` (a texture view of description `resource` and view words
+    /// `rest` at `address`) when it lies over a texture the GPU writes: true when the record is
+    /// served here (made, or counted as not made); false when it is an ordinary placed texture.
+    pub(super) fn placed_alias(&mut self, w0: u32, w1: u32, unordered: bool, resource: &[u32; 14], rest: &[u32; 14], address: u64) -> bool {
+        let Some((target, desc)) = self.alias_target(unordered, resource, rest, address) else { return false };
         let vkey = (target, desc, unordered);
         let arena_key = match self.aliases.views.get(&vkey) {
             Some(&k) => k,

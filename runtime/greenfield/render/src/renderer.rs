@@ -553,10 +553,43 @@ impl Renderer {
     fn resource(&mut self, id: u64, d: frame::d3d::ResourceDesc, address: Option<u64>) {
         self.resource_inner(id, d, address);
         // Views made before their resource: made now (only those naming it).
+        self.entries_waiting_for(id);
+    }
+
+    /// The view-table entries that waited for resource or texture `id` (made, or made after it
+    /// was put off for want of room): made now (only those naming it).
+    pub(super) fn entries_waiting_for(&mut self, id: u64) {
         if let Some(entries) = self.waiting_for.remove(&id) {
-            let mut w = EntryWriter { gpu: &self.g, heap: &self.heap, res: &self.t.res, images: &mut self.images, bias: self.g.mem.device_bias(), align: 4, stats: &mut self.entry_stats };
             for i in entries {
-                self.views.retry(i, &self.table, &mut w);
+                self.make_entry(i, true);
+            }
+        }
+    }
+
+    /// Makes view-table entry `i` as the table has it now (`pending_only`: only if it waits). A
+    /// placed view is made a view of its placed texture first (placed.rs `placed_entry_view`):
+    /// the entry writer makes no texture. An entry that still waits for its resource or texture
+    /// is retried when that one is made (`waiting_for`).
+    fn make_entry(&mut self, i: u32, pending_only: bool) {
+        if pending_only && !self.views.is_pending(i) {
+            return;
+        }
+        let Some((view, generation)) = self.table.entries.get(i as usize).cloned() else { return };
+        let view = match view {
+            View::Placed { unordered, resource, desc } => self.placed_entry_view(unordered, &resource, &desc).unwrap_or(View::Shader { resource: 0, desc: None }),
+            v => v,
+        };
+        let mut w = EntryWriter { gpu: &self.g, heap: &self.heap, res: &self.t.res, images: &mut self.images, bias: self.g.mem.device_bias(), align: 4, stats: &mut self.entry_stats };
+        if pending_only {
+            self.views.retry_as(i, generation, &view, &mut w);
+        } else {
+            self.views.entry_changed(i, generation, &view, &mut w);
+        }
+        if self.views.is_pending(i) {
+            if let View::Shader { resource, .. } | View::Unordered { resource, .. } = view {
+                if resource != 0 {
+                    self.waiting_for.entry(resource).or_default().push(i);
+                }
             }
         }
     }
@@ -716,17 +749,8 @@ impl Renderer {
         if self.table.apply(&rec.call) {
             match rec.call {
                 Call::ViewEntry { i, generation, .. } => {
-                    if let Some((view, g)) = self.table.entries.get(i as usize).cloned() {
-                        if g == generation {
-                            let mut w = EntryWriter { gpu: &self.g, heap: &self.heap, res: &self.t.res, images: &mut self.images, bias: self.g.mem.device_bias(), align: 4, stats: &mut self.entry_stats };
-                            self.views.entry_changed(i, generation, &view, &mut w);
-                            // Waiting for its resource: retried when that resource is made.
-                            if self.views.is_pending(i) {
-                                if let View::Shader { resource, .. } | View::Unordered { resource, .. } = view {
-                                    self.waiting_for.entry(resource).or_default().push(i);
-                                }
-                            }
-                        }
+                    if self.table.entries.get(i as usize).is_some_and(|e| e.1 == generation) {
+                        self.make_entry(i, false);
                     }
                 }
                 Call::ViewForget { i, .. } => {
@@ -1453,13 +1477,7 @@ impl Renderer {
         for slot in slots {
             let i = slot - VIEWS_AT;
             self.views.entry_lost(i);
-            let mut w = EntryWriter { gpu: &self.g, heap: &self.heap, res: &self.t.res, images: &mut self.images, bias: self.g.mem.device_bias(), align: 4, stats: &mut self.entry_stats };
-            self.views.retry(i, &self.table, &mut w);
-            if self.views.is_pending(i) {
-                if let Some((View::Shader { resource, .. } | View::Unordered { resource, .. }, _)) = self.table.entries.get(i as usize) {
-                    self.waiting_for.entry(*resource).or_default().push(i);
-                }
-            }
+            self.make_entry(i, true);
         }
     }
 

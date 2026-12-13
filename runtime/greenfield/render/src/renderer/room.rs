@@ -25,6 +25,11 @@
 
 use super::Renderer;
 
+/// An ask of budget room alone.
+fn budget(bytes: u64) -> crate::images::Want {
+    crate::images::Want { budget: bytes, holes: 0, largest: 0 }
+}
+
 /// Room under which copies are let go at a Present, and the room they are let go up to.
 const ROOM_LOW: i64 = 1 << 30;
 const ROOM_TARGET: i64 = 2 << 30;
@@ -72,7 +77,7 @@ impl Renderer {
             let done = unsafe { self.g.dev.get_semaphore_counter_value(self.timeline) }.unwrap_or(0);
             self.images.reclaim_done(&self.g, done);
             if self.room_now(kind) < need {
-                self.let_go(need - self.room_now(kind) + ROOM_LOW);
+                self.let_go(budget((need - self.room_now(kind) + ROOM_LOW).max(0) as u64));
             }
         }
         let ok = self.room_now(kind) >= need;
@@ -89,32 +94,38 @@ impl Renderer {
     pub(super) fn keep_room(&mut self) {
         let room = self.room_now(umem::Kind::Vram);
         if room < ROOM_LOW {
-            self.let_go(ROOM_TARGET - room);
+            self.let_go(budget((ROOM_TARGET - room) as u64));
         }
     }
 
-    /// Lets go of about `bytes` of the budget: every image of the blocks the plan empties
-    /// (placed textures end, texture objects' copies are declared again), not those the
-    /// submission being built fills.
-    pub(super) fn let_go(&mut self, bytes: i64) {
-        if bytes <= 0 {
-            return;
+    /// Lets go of the images the reclaimer's plan for `want` picks (`Images::drain_plan`: whole
+    /// blocks for budget room, room inside blocks for textures put off; placed textures end,
+    /// texture objects' copies are declared again), not those the submission being built fills.
+    /// False when no plan was made: the room of the last one is still on its way (one plan in
+    /// flight at a time); the caller asks again later.
+    pub(super) fn let_go(&mut self, want: crate::images::Want) -> bool {
+        if want.is_empty() {
+            return true;
         }
         // SAFETY: a query of the renderer's live timeline (never a wait).
         let done = unsafe { self.g.dev.get_semaphore_counter_value(self.timeline) }.unwrap_or(0);
         if done < self.room_stats.drain_until {
             self.room_stats.drains_pending += 1;
-            return;
+            return false;
         }
         let t0 = std::time::Instant::now();
         let floor = self.census.floor;
         let refill: std::collections::HashSet<u64> = self.refill.iter().copied().collect();
         let placed = &self.placed;
-        let (ids, planned, _) = self.images.drain_plan(bytes as u64, floor, |id, object| !refill.contains(&id) && (object || placed.has(id)));
+        let plan = self.images.drain_plan(want, floor, |id, object| !refill.contains(&id) && (object || placed.has(id)));
         self.room_stats.drains += 1;
         self.room_stats.drain_until = self.serial + 1;
-        self.room_stats.drain_planned = planned;
-        for id in ids {
+        self.room_stats.drain_planned = plan.blocks + plan.holes;
+        if plan.short {
+            // What is named needs more than what may go: the textures put off read null (rule 32).
+            umem::loud::fail("xuma-render: the reclaimer cannot make the room asked (what is named needs more than the card holds)", || format!("{want:?}, planned {} B of blocks and {} B inside blocks", plan.blocks, plan.holes));
+        }
+        for id in plan.ids {
             if !self.placed_evict(id) {
                 let n = self.images.get(id).map_or(0, |i| i.info.contents_bytes);
                 self.evict_copy(id);
@@ -123,6 +134,7 @@ impl Renderer {
             }
         }
         self.room_stats.drain_us += t0.elapsed().as_micros() as u64;
+        true
     }
 
     /// The renderer submitted timeline value `value`: the images and the census are told (the
