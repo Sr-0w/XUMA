@@ -129,6 +129,8 @@ pub(super) struct PlacedStats {
     /// that hold a placed view, made as views of their placed texture (`placed_entry_view`).
     pub views_waiting: u64,
     pub entries: u64,
+    /// Placed texture entries past the GPU's title window (rule 32: null).
+    pub outside_window: u64,
 }
 
 impl Placed {
@@ -286,6 +288,15 @@ impl Renderer {
         if let Some((target, words)) = self.alias_target(unordered, resource, &rest, address) {
             self.placed_touch(target);
             return Some(as_view(target, words));
+        }
+        // Past the title window the GPU reaches no byte of it: a texture made there could never
+        // be filled (fill.rs `outside`). The title side names such memory only through resources
+        // our runtime placed in host memory (docs/xuma/audit/device-lost-xr98.md section 3).
+        if !crate::in_title_window(address, 1) {
+            self.placed.stats.not_made += 1;
+            self.placed.stats.outside_window += 1;
+            umem::loud::fail("xuma-render: a view-table entry's placed texture view lies past the GPU's title window (reads null)", || format!("address {address:#x} resource {resource:x?}"));
+            return None;
         }
         let Some(id) = self.placed_texture(unordered, resource, &rest, address) else {
             self.placed.stats.not_made += 1;

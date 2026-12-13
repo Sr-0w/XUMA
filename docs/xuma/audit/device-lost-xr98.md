@@ -79,9 +79,36 @@ in xr94, xr96 and xr97 without a loss. It adds pressure; it is not the fault.
 * **What the title's shaders read is whatever the descriptor names, at every read.** A texture
   copy our renderer keeps for such a view must therefore exist whenever a descriptor naming it can
   be read. A put-off texture that reads null is a gap in our implementation, not console behaviour.
-* **Ghidra.** The title's call sites of the placed view methods were not disassembled for this
-  note. The contract above rests on the header and the platform notes. A check of the addresses
-  the title passes (where the entries above 2^40 come from) is still open; see section 6.
+* **Ghidra: where a placed view's address comes from** (project read only, 2026-12-13; the
+  call sites of the placed view methods were first located in docs/xuma/pass-b.md item 3):
+  * the title calls the placed shader-resource view method (device table +0x230) through one
+    thin wrapper for its textures (+0x4ecc800), and directly at two more sites (+0x4e31bb0 for
+    srv, +0x511f160 for uav). The device it calls is the one global device object;
+  * the texture path (+0x4ecc510, its main caller) builds the view and the resource description
+    from the texture object, and takes the address from one function (+0x4ecc8f0):
+    * the address is the texture's own field, or, when the texture holds a resource object,
+      that object's GPU address (its interface's slot +0x58, which is our resource method
+      `gpu_address`: `data()`, the memory our runtime gave the resource);
+    * an address inside the title's CPU upload range is moved to that range's GPU alias. The
+      function that sets both ranges up (+0x1e6c110) gets them from the title's virtual
+      allocation calls: title memory;
+  * so a placed view names title memory, or the memory our runtime gave a resource. Title memory
+    lies in the window the GPU reaches (below 2^37: umem refuses mappings past it, loudly). An
+    address past 2^40 can therefore only be memory our runtime allocated for a resource outside
+    that window. Before the fix below, that was heap memory: `create_heap` took it from our own
+    allocator (host memory, at addresses near 2^41), while committed resources already came
+    from the title's allocator.
+* **Ghidra: can such a view name memory the title released.** The texture path rewrites the
+  kept descriptor in place when streaming changes the resident levels (+0x4ecc510, pass-b.md),
+  and the buffer views rotate four versions behind a dirty mask. Nothing in these functions
+  clears a descriptor when the memory goes. A descriptor may therefore still name memory the
+  title released, and the title must not read it. On the console such a read would fault too.
+  * On our side, title memory the title released stays in the window: a page nothing is bound
+    to reads zeros, it does not fault.
+  * Our copies of it end, and since 4.1 their descriptors are cut before their memory is
+    reused.
+  * What could fault is any GPU access through `bias + address` past the window. That is what
+    4.4 closes.
 
 ## 4. The fixes
 
@@ -148,6 +175,30 @@ in xr94, xr96 and xr97 without a loss. It adds pressure; it is not the fault.
 * **Tests.** `a_placed_view_table_entry_is_planned_as_an_inline_one` (the split of the 16 words is
   the title side's; the plan matches the inline record's). The texture side runs on the GPU only.
 
+### 4.4 No GPU access past the title window (found by the Ghidra check)
+
+* **Gap.**
+  * Device heaps were host memory past the window, so resources placed in them had GPU addresses
+    no GPU access can reach.
+  * The texture fill (detile) reads `bias + address` and the buffer and constant descriptors
+    name `bias + address`, none of them bounded by the window.
+  * Fix 4.3 (9890739) made a texture for a placed entry at such an address and filled it: a
+    GPU page fault waiting for the first such entry. The entries 8,000 to 8,289 of xr98
+    (past 2^40) were exactly that.
+* **Fix.**
+  * xuma-gpu-vk `create_heap` takes heap memory from the title's allocator, as committed
+    resources do. A heap is title memory in the window, and its placed resources have their
+    addresses there.
+  * `in_title_window` bounds every GPU access by title address that is not already bounded:
+    * a fill or refill past the window is refused (`fills_outside_window`);
+    * a buffer or constant view past it reads null (`views_outside_window`);
+    * a placed texture entry past it reads null (`placed ... outside_window`);
+    * each is said aloud (rule 32). The shaders' reads by address were already bounded (the
+      translator's window check), and copies, RT and indirect arguments already went through
+      `locate`, which refuses ranges the window does not hold.
+* **Tests.** `the_title_window_bounds_gpu_addresses`. The heap change runs on the GPU only: the
+  next run's `placed ... outside_window` and `views_outside_window` should stay 0.
+
 ## 5. GPU checks (for the integrator)
 
 1. A gameplay run like xr98 (the same save, about 300 s, probe frames on), STRICT off. Expected:
@@ -161,7 +212,5 @@ in xr94, xr96 and xr97 without a loss. It adds pressure; it is not the fault.
 
 ## 6. Open
 
-* Where the placed views above 2^40 come from: the Ghidra check of the addresses the title passes
-  to the placed view methods.
 * Whether the named working set fits the card: `room_short` in the next run says it. If it does
   not, the texture copies need another home (a lower level of detail is not acceptable: fidelity).

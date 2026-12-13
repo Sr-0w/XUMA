@@ -67,6 +67,8 @@ pub struct EntryStats {
     /// serves them). A state, not a failure.
     pub sampler_entries: u64,
     pub resource_missing: u64,
+    /// Buffer and constant views past the GPU's title window (rule 32): null.
+    pub outside_window: u64,
     /// Views of no resource (a null resource with a description): the null descriptor, made.
     pub null_resource: u64,
 }
@@ -215,6 +217,9 @@ impl EntryWriter<'_> {
         // The view's own bytes, not cut at the resource's (desc::buffer_span).
         let (off, len) = desc::buffer_span(r, &access, size);
         let at = base + off;
+        if !crate::in_title_window(at, len) {
+            return self.outside(slot, at, len);
+        }
         match placement(at, self.align, &access, vkshader::emit::direct_desc()) {
             Placement::Descriptor => {}
             Placement::ByAddress => {
@@ -249,6 +254,9 @@ impl EntryWriter<'_> {
             self.null(slot);
             return true;
         }
+        if !crate::in_title_window(address, u64::from(size)) {
+            return self.outside(slot, address, u64::from(size));
+        }
         if address % self.align != 0 {
             self.stats.unaligned_null += 1;
             umem::loud::fail("xuma-render: a constant buffer view not on the device's alignment (null)", || format!("slot {slot} at {address:#x}"));
@@ -259,6 +267,15 @@ impl EntryWriter<'_> {
         self.left(left);
         self.entry_size(slot, u64::from(size));
         self.stats.constants += 1;
+        true
+    }
+
+    /// A view of memory past the title window (`at`, `len` bytes): its descriptor would name
+    /// `bias + at`, no memory of the device (a GPU page fault). Null, said aloud (rule 32).
+    fn outside(&mut self, slot: u32, at: u64, len: u64) -> bool {
+        self.stats.outside_window += 1;
+        umem::loud::fail("xuma-render: a buffer view past the GPU's title window (null)", || format!("slot {slot} at {at:#x} + {len:#x}"));
+        self.null(slot);
         true
     }
 

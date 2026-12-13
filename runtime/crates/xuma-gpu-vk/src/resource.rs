@@ -804,7 +804,12 @@ pub(crate) extern "system" fn create_heap(
         size: desc.size,
         alignment: desc.alignment.max(KIB_64),
     };
-    let memory = match Memory::new(info) {
+    // A heap is graphics memory the title places resources in: from the title's allocator, as
+    // committed resources are, so that it is title memory in the window the GPU reaches (a
+    // resource placed in it has its address there). From our own allocator it was host memory
+    // past that window: the title's views of those resources named addresses no GPU access can
+    // reach (docs/xuma/audit/device-lost-xr98.md section 3).
+    let memory = match Memory::for_resource(info, desc.properties.kind) {
         Ok(memory) => memory,
         Err(hr) => return hr,
     };

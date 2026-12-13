@@ -1498,6 +1498,7 @@ impl Renderer {
             ("rect_stages_missing", c.rect_stages_missing),
             ("views_unaligned_null", e.unaligned_null),
             ("views_format_null", e.format_null),
+            ("views_outside_window", e.outside_window),
             // View-table entries whose view is not made now (their resource is missing or its
             // image failed): a state. The attempts (`textures_pending`, `resource_missing` in the
             // entry counters) also count views made later, and sampler entries are served by the
@@ -1510,6 +1511,7 @@ impl Renderer {
             ("fills_no_contents", f.no_contents - self.fills.unfilled_by_design()),
             ("fills_runs_failed", f.runs_failed),
             ("fills_depth_skipped", f.depth_skipped),
+            ("fills_outside_window", f.outside_window),
             ("draws_unknown_target", l.unknown_target),
             ("target_slots_no_record", l.target_no_record),
             ("draws_graphics_pending", l.graphics_pending),

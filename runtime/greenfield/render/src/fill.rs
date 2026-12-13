@@ -53,6 +53,8 @@ pub struct FillStats {
     pub fills: u64,
     pub bytes: u64,
     pub no_contents: u64,
+    /// Textures whose title memory lies past the GPU's title window (rule 32): never read.
+    pub outside_window: u64,
     pub runs_failed: u64,
     pub depth_skipped: u64,
     pub runs_shapes: u64,
@@ -483,12 +485,21 @@ impl Fills {
         v
     }
 
+    /// A texture whose title memory lies past the title window: the detile reads `bias +
+    /// address`, and past the window that is no memory of the device (a GPU page fault). Never
+    /// filled, said aloud (rule 32).
+    fn outside(&mut self, address: u64, bytes: u64) -> Filled {
+        self.stats.outside_window += 1;
+        umem::loud::fail("xuma-render: a texture's title memory lies past the GPU's title window (not filled)", || format!("{address:#x} + {bytes:#x}"));
+        Filled::Never
+    }
+
     /// Records the fill of `img` from title memory into `tape`; `use_value`: the timeline value of
     /// the submission that carries the tape (its staging goes back after it). False when the
     /// texture has no contents in title memory or its shape gives no runs (counted).
     pub fn fill(&mut self, g: &Gpu, tape: &mut Tape, img: &Image, use_value: u64) -> Filled {
         let info = &img.info;
-        let Source::TitleMemory { address, .. } = info.source else {
+        let Source::TitleMemory { address, tiled_bytes } = info.source else {
             self.stats.no_contents += 1;
             let why = match info.source {
                 Source::None(w) => w,
@@ -497,6 +508,9 @@ impl Fills {
             self.note(why, info);
             return Filled::Never;
         };
+        if !crate::in_title_window(address, tiled_bytes) {
+            return self.outside(address, tiled_bytes);
+        }
         if img.depth {
             // Depth contents come from the GPU's own writes (the title clears or draws them).
             self.stats.depth_skipped += 1;
@@ -555,6 +569,9 @@ impl Fills {
         let (Owed::Ranges(ranges), Source::TitleMemory { address, tiled_bytes }) = (owed, info.source) else {
             return self.fill(g, tape, img, use_value);
         };
+        if !crate::in_title_window(address, tiled_bytes) {
+            return self.outside(address, tiled_bytes);
+        }
         if img.depth || info.contents_bytes == 0 || matches!(info.tiling, Tiling::Unknown(_)) {
             return self.fill(g, tape, img, use_value);
         }
