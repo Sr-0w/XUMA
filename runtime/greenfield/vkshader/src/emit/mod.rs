@@ -1876,6 +1876,70 @@ mod tests {
         }
     }
 
+    /// `v_rcp_f32` is one host divide of 1.0, nothing around it: the host's compiler makes that a
+    /// single `v_rcp_f32` (AMD's offline compiler for our card, checked on a store program: the
+    /// console's six `v_rcp_f32` and one `v_rcp_iflag_f32` are seven there), so the host computes
+    /// the console's hardware reciprocal. A correction to the correctly rounded value would
+    /// differ from the console wherever the hardware's 1-ULP reciprocal is not correctly rounded.
+    #[cfg(windows)]
+    #[test]
+    fn a_reciprocal_is_the_hosts_hardware_reciprocal() {
+        let words = [
+            0x7E02_5500u32, // v_rcp_f32 v1, v0
+            0xF800_180F,
+            0x0101_0101, // exp mrt0, v1, v1, v1, v1 done vm
+            0xBF81_0000,
+        ];
+        let native = super::NativeProgram {
+            stage: super::HwStage::Ps,
+            wave64: false,
+            vgprs: 2,
+            layout: vec![],
+            used: vec![],
+            io: crate::native::StageIo::Ps {
+                inputs: vec![],
+                input_addr: 2,
+                db_shader_control: 0,
+                cb_shader_mask: 0xF,
+                patches: vec![],
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let target = SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        };
+        let osg1 = super::container::signature(&[target], false);
+        let isg1 = super::container::signature(&[], true);
+        let bytes =
+            crate::dxbc::build(&[(super::FourCC::ISG1, &isg1), (super::FourCC::OSG1, &osg1)]);
+        let c = super::Container::parse(&bytes).unwrap();
+        let p = crate::ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+        let st = crate::structure::structure(&p).unwrap();
+        let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = crate::io::raise(&p, &native).unwrap();
+        let dxil = super::emit(&c, &native, &p, &st, &io, &res).unwrap().dxil;
+        let Some(text) = dump_dxil(&dxil) else {
+            eprintln!("no dxc.exe; DXIL check skipped");
+            return;
+        };
+        let body: Vec<&str> = text.lines().filter(|l| l.trim_start().starts_with('%')).collect();
+        let float_ops: Vec<&&str> = body
+            .iter()
+            .filter(|l| ["fdiv", "fmul", "fadd", "fsub", "fcmp", "dx.op.tertiary", "dx.op.binary"].iter().any(|o| l.contains(o)))
+            .collect();
+        assert_eq!(float_ops.len(), 1, "{float_ops:#?}");
+        assert!(float_ops[0].contains("fdiv") && float_ops[0].contains("float 1.000000e+00,"), "{}", float_ops[0]);
+    }
+
     /// A tool (`--ignored`): every pixel program of the local shader store (read only;
     /// `XUMA_CENSUS_STORE` else `%USERPROFILE%/.local/share/xuma/shader-store`) whose
     /// CB_SHADER_MASK skips targets. Checks that its colour exports are numbered densely, that

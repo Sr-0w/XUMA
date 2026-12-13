@@ -61,6 +61,27 @@ pub(super) enum TMin {
     Value(Value),
 }
 
+/// The host query's t range for a console ray (`TMin`, `TMax`, as bits), or `None` when the
+/// console finds no candidate at all (the host query then traces with instance mask 0 and range
+/// [0, 0]: nothing found, and every operand valid).
+///
+/// The console's traversal accepts a triangle hit at `t` only when its node test finds it in
+/// front of the origin (`t > 0`; a NaN `t` misses), its box tests reach it (boxes are clipped to
+/// [0, TCurrent]) and `!(t < TMin || t >= TCurrent)`, TCurrent starting at `TMax`. So a `TMin`
+/// that is negative, zero or NaN bounds nothing (the lower bound is 0), a positive one is the
+/// lower bound, and no candidate exists when `TMax` is NaN or not above that bound. Vulkan wants
+/// both bounds non-negative and ordered, else the query is undefined. Mirrored one to one by
+/// [`Lower::rq_inputs`]. Left over: the equality edges (the console excludes `t == 0` and
+/// `t == TCurrent`, Vulkan includes them), which the host's own intersection arithmetic does not
+/// reproduce anyway.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn host_t_range(tmin: u32, tmax: u32) -> Option<(u32, u32)> {
+    let (tmin, tmax) = (tmin as i32, tmax as i32);
+    let lo = if tmin > 0 && tmin <= 0x7F80_0000 { tmin } else { 0 };
+    let tmax_number = (tmax as u32 & 0x7FFF_FFFF) <= 0x7F80_0000;
+    (tmax_number && lo < tmax).then_some((lo as u32, tmax as u32))
+}
+
 /// Instance inclusion mask operand (low 8 bits).
 #[derive(Debug, Clone, Copy)]
 pub(super) enum InstanceMask {
@@ -7575,13 +7596,9 @@ impl<'a> Lower<'a> {
             dir[c] = self.as_float(dv);
         }
         let tmax_i32 = self.i32_of(q.tmax_val)?;
-        let tmax = self.as_float(tmax_i32);
-        let tmin = match q.tmin {
-            TMin::Zero => self.s.m.f32(0.0f32.to_bits()),
-            TMin::Value(v) => {
-                let tv = self.i32_of(v)?;
-                self.as_float(tv)
-            }
+        let tmin_bits = match q.tmin {
+            TMin::Zero => None,
+            TMin::Value(v) => Some(self.i32_of(v)?),
         };
         let entry_blk = self.cur;
         let instance_mask = match q.instance_mask {
@@ -7597,6 +7614,30 @@ impl<'a> Lower<'a> {
                 self.s.m.bin(entry_blk, Bin::LShr, mv, k24)
             }
         };
+        // The host's t range, as `host_t_range` (integer tests on the bits: no float compare
+        // a fast-math fold could change for a NaN).
+        let c = entry_blk;
+        let zero = self.s.m.i32(0);
+        let inf = self.s.m.i32(0x7F80_0000);
+        let lo = match tmin_bits {
+            None => zero,
+            Some(b) => {
+                let above_zero = self.s.m.cmp(c, pred::SGT, b, zero);
+                let at_most_inf = self.s.m.cmp(c, pred::SLE, b, inf);
+                let positive = self.s.m.bin(c, Bin::And, above_zero, at_most_inf);
+                self.s.m.select(c, positive, b, zero)
+            }
+        };
+        let abs_mask = self.s.m.i32(0x7FFF_FFFF);
+        let tmax_abs = self.s.m.bin(c, Bin::And, tmax_i32, abs_mask);
+        let tmax_number = self.s.m.cmp(c, pred::IULE, tmax_abs, inf);
+        let below = self.s.m.cmp(c, pred::SLT, lo, tmax_i32);
+        let some = self.s.m.bin(c, Bin::And, tmax_number, below);
+        let lo = self.s.m.select(c, some, lo, zero);
+        let tmin = self.as_float(lo);
+        let hi = self.s.m.select(c, some, tmax_i32, zero);
+        let tmax = self.as_float(hi);
+        let instance_mask = self.s.m.select(c, some, instance_mask, zero);
         Ok(RqInputs { tlas: tlas_handle, entry, origin, dir, tmin, tmax, tmax_i32, instance_mask })
     }
 

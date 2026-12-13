@@ -557,3 +557,56 @@ fn hit_markers_tell_a_hit_and_which_query() {
         }
     }
 }
+
+/// The host query's t range against the console's acceptance of a triangle hit at t (its node
+/// test: `t > 0`; its boxes: clipped to [0, TMax]; its traversal: `!(t < TMin || t >= TCurrent)`),
+/// for every kind of bound: NaN, infinities, signed zeros, negatives, denormals. Equal for every t
+/// but the equality edges `t == 0` and `t == TMax` (the console excludes them, Vulkan includes
+/// them), and the range is always a valid Vulkan one: non-negative, ordered, a finite TMin.
+#[test]
+fn a_ray_query_traces_the_t_range_the_console_accepts() {
+    use super::lower::rayquery::host_t_range;
+    let values = [
+        f32::NAN,
+        -f32::NAN,
+        f32::NEG_INFINITY,
+        -1.0e30,
+        -2.5,
+        -1.0e-40,
+        -0.0,
+        0.0,
+        1.0e-40,
+        1.0e-3,
+        0.5,
+        1.0,
+        2.5,
+        1.0e30,
+        f32::INFINITY,
+    ];
+    let ts = [1.0e-40f32, 1.0e-6, 1.0e-3, 0.25, 0.5, 0.75, 1.0, 2.0, 2.5, 3.0, 1.0e20, 1.0e30, 3.0e38];
+    for &tmin in &values {
+        for &tmax in &values {
+            let range = host_t_range(tmin.to_bits(), tmax.to_bits());
+            if let Some((lo, hi)) = range {
+                let (lo, hi) = (f32::from_bits(lo), f32::from_bits(hi));
+                assert!(lo >= 0.0 && lo.is_finite() && hi >= lo, "{tmin} {tmax}: [{lo}, {hi}]");
+                assert!(lo.is_sign_positive() && hi.is_sign_positive());
+            }
+            for &t in &ts {
+                if t == tmax {
+                    continue;
+                }
+                let console = t > 0.0 && t <= tmax && !(t < tmin || t >= tmax);
+                let host = range.is_some_and(|(lo, hi)| f32::from_bits(lo) <= t && t <= f32::from_bits(hi));
+                assert_eq!(host, console, "TMin {tmin}, TMax {tmax}, t {t}");
+            }
+        }
+    }
+    // A NaN TMax, or one not above the bound: no candidate at all.
+    assert_eq!(host_t_range(0.0f32.to_bits(), f32::NAN.to_bits()), None);
+    assert_eq!(host_t_range(2.0f32.to_bits(), 2.0f32.to_bits()), None);
+    assert_eq!(host_t_range((-1.0f32).to_bits(), 0.0f32.to_bits()), None);
+    // A NaN or negative TMin bounds nothing.
+    assert_eq!(host_t_range(f32::NAN.to_bits(), 4.0f32.to_bits()), Some((0, 4.0f32.to_bits())));
+    assert_eq!(host_t_range((-3.0f32).to_bits(), 4.0f32.to_bits()), Some((0, 4.0f32.to_bits())));
+}
