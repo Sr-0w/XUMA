@@ -101,7 +101,7 @@ pub struct ViewCache {
     /// The words of each inline slot (`inline` by slot): letting slots go costs what leaves.
     inline_words: FxMap<u32, [u32; 3]>,
     arena: SlotArena,
-    /// Entries whose view could not be made yet (`retry_pending`).
+    /// Entries whose view could not be made yet (`retry_as`).
     pending: Vec<u32>,
     /// Counters (rule 5): entries written, inline views made, inline lookups that found theirs.
     pub stats: Stats,
@@ -165,7 +165,7 @@ impl ViewCache {
                 self.pending.retain(|&p| p != i);
             }
         } else {
-            // Not makeable yet: null now, made when its resource appears (`retry_pending`).
+            // Not makeable yet: null now, made when its resource appears (`retry_as`).
             w.null(slot);
             *self.made_mut(i) = NONE;
             self.stats.not_now += 1;
@@ -176,7 +176,7 @@ impl ViewCache {
     }
 
     /// Entries whose view could not be made at their event (its resource not there yet), by entry:
-    /// the generation to make. The front retries them when resources appear (`retry_pending`).
+    /// the generation to make. The front retries them when resources appear (`retry_as`).
     pub fn pending_entries(&self) -> impl Iterator<Item = u32> + '_ {
         self.pending.iter().copied()
     }
@@ -191,28 +191,12 @@ impl ViewCache {
         self.pending.contains(&i)
     }
 
-    /// Makes entry `i` again if it is still pending and `table` still has its generation.
-    pub fn retry(&mut self, i: u32, table: &frame::views::ViewTable, w: &mut impl DescriptorWriter) {
+    /// Makes entry `i` again as `view` of generation `generation` if it is still pending (the
+    /// owner resolved the table's view first: a placed texture view, renderer/placed.rs).
+    pub fn retry_as(&mut self, i: u32, generation: u32, view: &View, w: &mut impl DescriptorWriter) {
         let Some(at) = self.pending.iter().position(|&p| p == i) else { return };
         self.pending.swap_remove(at);
-        if let Some((view, generation)) = table.entries.get(i as usize) {
-            let (view, generation) = (view.clone(), *generation);
-            self.entry_changed(i, generation, &view, w);
-        }
-    }
-
-    /// Makes again the entries left pending whose generation `table` still has.
-    pub fn retry_pending(&mut self, table: &frame::views::ViewTable, w: &mut impl DescriptorWriter) {
-        let pending = std::mem::take(&mut self.pending);
-        for i in pending {
-            match table.entries.get(i as usize) {
-                Some((view, generation)) => {
-                    let (view, generation) = (view.clone(), *generation);
-                    self.entry_changed(i, generation, &view, w);
-                }
-                None => {}
-            }
-        }
+        self.entry_changed(i, generation, view, w);
     }
 
     /// The title let entry `i` go (or moved its generation on without a view): its slot reads null.
@@ -231,7 +215,7 @@ impl ViewCache {
 
     /// Entry `i`'s slot was made null under it: the image it showed ended while the title kept
     /// the entry. It holds no generation any more and waits for its resource like an entry made
-    /// before it (`retry`).
+    /// before it (`retry_as`).
     pub fn entry_lost(&mut self, i: u32) {
         if self.entry_slot(i).is_none() {
             return;
@@ -473,11 +457,11 @@ mod tests {
         assert!(c.is_pending(3));
         // The resource is not there: the entry waits.
         w.refuse = true;
-        c.retry(3, &t, &mut w);
+        c.retry_as(3, 5, &t.entries[3].0, &mut w);
         assert!(c.is_pending(3) && w.writes.len() == 1);
         // It is made again under its id: the same generation is written again.
         w.refuse = false;
-        c.retry(3, &t, &mut w);
+        c.retry_as(3, 5, &t.entries[3].0, &mut w);
         assert_eq!(w.writes, [1003, 1003]);
         assert_eq!(c.entry_generation(3), Some(5));
         assert!(!c.is_pending(3));

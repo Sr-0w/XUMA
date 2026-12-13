@@ -118,7 +118,8 @@ pub enum Plan<'a> {
     /// A sampler entry: served by the sampler heap.
     Sampler,
     /// A texture view of placed memory: made by renderer/placed.rs (its image first, then the
-    /// view as an entry view of that image), never through this writer.
+    /// view as an entry view of that image; a view-table entry's through `placed_entry_view`),
+    /// never through this writer.
     PlacedTexture,
 }
 
@@ -143,8 +144,29 @@ pub fn plan<'a>(view: &ViewRef<'a>) -> Plan<'a> {
             let size = u64::from(resource[4]) | u64::from(resource[5]) << 32;
             Plan::PlacedBuffer { class: if unordered { BufferClass::Uav } else { BufferClass::Srv }, address, size, desc: d }
         }
+        // A view-table entry of placed memory: its words as an inline placed view's (the view's
+        // words 10 and 11 are its address), a buffer or structure made by address here.
+        ViewRef::Entry(View::Placed { unordered, resource, desc }) if resource[0] == DIM_BUFFER || desc[1] == DIM_STRUCTURE => {
+            let (_, address) = placed_entry_words(desc);
+            let d: &[u32; 10] = desc[..10].try_into().expect("a placed view has 16 words");
+            if d[1] == DIM_STRUCTURE {
+                return Plan::Structure(address);
+            }
+            let size = u64::from(resource[4]) | u64::from(resource[5]) << 32;
+            Plan::PlacedBuffer { class: if *unordered { BufferClass::Uav } else { BufferClass::Srv }, address, size, desc: d }
+        }
         ViewRef::Placed { .. } | ViewRef::Entry(View::Placed { .. }) => Plan::PlacedTexture,
     }
+}
+
+/// A placed view's 16 words (a view-table entry's, as the title made it) as an inline placed
+/// view's: the view's words without the address (words 0-9, then 12-15) and the address (words
+/// 10 and 11), the split the title side makes for its records (frame `views` shapes).
+pub fn placed_entry_words(desc: &[u32; 16]) -> ([u32; 14], u64) {
+    let mut rest = [0u32; 14];
+    rest[..10].copy_from_slice(&desc[..10]);
+    rest[10..].copy_from_slice(&desc[12..]);
+    (rest, u64::from(desc[10]) | u64::from(desc[11]) << 32)
 }
 
 /// Writes views into the heap.
@@ -374,6 +396,31 @@ mod tests {
         assert_eq!(placed(&resource, &rest), "structure 0x100000");
         resource[0] = 3;
         assert_eq!(placed(&resource, &rest), "placed texture");
+    }
+
+    /// A view-table entry of placed memory (the title side makes one when the address does not
+    /// fit an inline record): a buffer or structure is made here by its address, as an inline
+    /// one; a texture never reaches the writer (the renderer makes it a view of its placed
+    /// texture first). Its words split as the title side's records do.
+    #[test]
+    fn a_placed_view_table_entry_is_planned_as_an_inline_one() {
+        let mut resource = [0u32; 14];
+        (resource[0], resource[4]) = (DIM_BUFFER, 4096);
+        let mut desc: [u32; 16] = std::array::from_fn(|k| 0x100 + k as u32);
+        (desc[0], desc[1], desc[10], desc[11]) = (42, DIM_BUFFER, 0x2000, 0x123);
+        let (rest, address) = placed_entry_words(&desc);
+        assert_eq!(address, 0x123_0000_2000, "past 2^40: an entry, not a record");
+        assert_eq!((rest[9], rest[10], rest[13]), (0x109, 0x10c, 0x10f));
+        let entry = View::Placed { unordered: false, resource, desc };
+        assert_eq!(plan(&ViewRef::Entry(&entry)).to_owned_kind(), "placed buffer srv 0x12300002000 4096");
+        // The same view as an inline record plans the same.
+        assert_eq!(plan(&ViewRef::Placed { unordered: false, resource: &resource, rest: &rest, address }).to_owned_kind(), "placed buffer srv 0x12300002000 4096");
+        let mut s = desc;
+        s[1] = DIM_STRUCTURE;
+        assert_eq!(plan(&ViewRef::Entry(&View::Placed { unordered: false, resource, desc: s })), Plan::Structure(0x123_0000_2000));
+        resource[0] = 3;
+        desc[1] = 4;
+        assert_eq!(plan(&ViewRef::Entry(&View::Placed { unordered: true, resource, desc })), Plan::PlacedTexture);
     }
 
     /// A raw or structured view that does not start on the alignment (16-bit data at an address

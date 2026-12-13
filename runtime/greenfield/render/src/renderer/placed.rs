@@ -73,6 +73,9 @@ pub(super) struct Placed {
     entry_slots: std::collections::HashMap<u32, u32>,
     /// Records out of the table whose rows stay for work in flight (placed_table.rs `Leaving`).
     leaving: super::placed_table::Leaving,
+    /// Records named while their texture was put off for want of room (images.rs `put_off`):
+    /// their views are made once it is ([`Renderer::placed_made`]).
+    waiting: std::collections::HashMap<u64, Vec<(u32, u32)>>,
     next: u64,
     pub(super) stats: PlacedStats,
     /// The first failure of each kind (for the report).
@@ -122,6 +125,10 @@ pub(super) struct PlacedStats {
     pub fail_texture: u64,
     pub fail_image: u64,
     pub fail_view: u64,
+    /// Records named while their texture was put off (made once it is), and view-table entries
+    /// that hold a placed view, made as views of their placed texture (`placed_entry_view`).
+    pub views_waiting: u64,
+    pub entries: u64,
 }
 
 impl Placed {
@@ -184,26 +191,17 @@ impl Renderer {
         if self.placed_alias(w0, w1, unordered, &resource, &rest, address) {
             return;
         }
-        // The level the view starts at: the title holds the texture from there on (held.rs). A
-        // texture already held from a lower level has the view's levels too.
-        let first = super::held::first_level(unordered, &rest);
-        let Some(base) = self.placed_base(&resource, address, first) else {
+        let Some(id) = self.placed_texture(unordered, &resource, &rest, address) else {
             self.placed.stats.not_made += 1;
             return;
         };
-        let filler = without_filler(&resource);
-        let key = (address, filler, base);
-        let found = (0..=base).find_map(|b| self.placed.textures.get(&(address, filler, b)).copied());
-        let id = match found.or_else(|| self.placed_grow(key, &resource, first)) {
-            Some(id) => id,
-            None => match self.make_placed_texture(key, &resource, address, first) {
-                Some(id) => id,
-                None => {
-                    self.placed.stats.not_made += 1;
-                    return;
-                }
-            },
-        };
+        // Its image put off for want of room: the view is made once it is (`placed_made`).
+        if self.images.get(id).is_none() && self.images.waits(id) {
+            self.placed.waiting.entry(id).or_default().push((w0, w1));
+            self.placed.stats.views_waiting += 1;
+            self.images.touch(id);
+            return;
+        }
         // The view's descriptor, pinned in the inline arena.
         let mut desc = [0u32; 10];
         desc.copy_from_slice(&rest[..10]);
@@ -244,6 +242,67 @@ impl Renderer {
         }
         self.images.touch(id);
         self.placed.record_texture.insert((w0, w1), id);
+    }
+
+    /// The placed texture (made from title memory) a view at `address` of description
+    /// `resource` and view words `rest` shows: found, grown (M7) or made. `None` when its
+    /// description makes no texture or its image fails. Its image may be put off for want of
+    /// room (`Images::waits`): it is made at a later submission.
+    fn placed_texture(&mut self, unordered: bool, resource: &[u32; 14], rest: &[u32; 14], address: u64) -> Option<u64> {
+        // The level the view starts at: the title holds the texture from there on (held.rs). A
+        // texture already held from a lower level has the view's levels too.
+        let first = super::held::first_level(unordered, rest);
+        let base = self.placed_base(resource, address, first)?;
+        let filler = without_filler(resource);
+        let key = (address, filler, base);
+        let found = (0..=base).find_map(|b| self.placed.textures.get(&(address, filler, b)).copied());
+        found.or_else(|| self.placed_grow(key, resource, first)).or_else(|| self.make_placed_texture(key, resource, address, first))
+    }
+
+    /// A view-table entry holds a view of placed memory (the title side makes one an entry when
+    /// its address does not fit an inline record, or the shapes are full): the view the entry
+    /// writer makes at the entry's slot. A texture view is a view of the placed texture
+    /// (`placed_texture`, or the texture the GPU writes there, alias.rs), with the view's own
+    /// words; a view of no memory is the null view; a buffer or structure view stays as it is
+    /// (the writer reads it by its address: entries.rs `plan`). `None` when no texture can be
+    /// made from it (counted: the entry reads null, loudly).
+    pub(super) fn placed_entry_view(&mut self, unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> Option<frame::views::View> {
+        let (rest, address) = crate::entries::placed_entry_words(desc);
+        let as_view = |id: u64, words: [u32; 10]| {
+            if unordered {
+                frame::views::View::Unordered { resource: id, counter: 0, desc: Some(words) }
+            } else {
+                frame::views::View::Shader { resource: id, desc: Some(words) }
+            }
+        };
+        if resource[0] == crate::desc::DIM_BUFFER || desc[1] == crate::desc::DIM_STRUCTURE {
+            return Some(frame::views::View::Placed { unordered, resource: *resource, desc: *desc });
+        }
+        self.placed.stats.entries += 1;
+        if null_view(address, resource) {
+            self.placed.stats.null_views += 1;
+            return Some(as_view(0, rest[..10].try_into().expect("ten words")));
+        }
+        if let Some((target, words)) = self.alias_target(unordered, resource, &rest, address) {
+            self.placed_touch(target);
+            return Some(as_view(target, words));
+        }
+        let Some(id) = self.placed_texture(unordered, resource, &rest, address) else {
+            self.placed.stats.not_made += 1;
+            umem::loud::fail("xuma-render: a view-table entry's placed texture view makes no texture (reads null)", || format!("address {address:#x} resource {resource:x?}"));
+            return None;
+        };
+        self.placed_touch(id);
+        Some(as_view(id, rest[..10].try_into().expect("ten words")))
+    }
+
+    /// Placed texture `id`, put off for want of room, was made (renderer/copies.rs
+    /// `adopt_named`): the views of the records named meanwhile are made now.
+    pub(super) fn placed_made(&mut self, id: u64) {
+        let Some(records) = self.placed.waiting.remove(&id) else { return };
+        for (w0, w1) in records {
+            self.placed_view(w0, w1);
+        }
     }
 
     /// The title's level the image of the texture at `address` starts at for a view from level
@@ -378,7 +437,8 @@ impl Renderer {
         self.placed.next += 1;
         let id = PLACED_ID | self.placed.next;
         self.texture_made(id, held.info, held.base);
-        if self.images.get(id).is_none() {
+        // (Put off for want of room it is kept: made at a later submission, `placed_made`.)
+        if self.images.get(id).is_none() && !self.images.waits(id) {
             self.placed.stats.fail_image += 1;
             self.placed.first_fail_image.get_or_insert_with(|| format!("{desc:?} at {address:#x}"));
             return None;
@@ -440,6 +500,7 @@ impl Renderer {
     /// once the GPU completed the work submitted so far.
     fn end_placed(&mut self, id: u64) {
         let Some((address, _, key, records, _, views)) = self.placed.by_id.remove(&id) else { return };
+        self.placed.waiting.remove(&id);
         for r in records {
             self.placed.record_texture.remove(&r);
             self.placed_table_take(r.0, r.1);
