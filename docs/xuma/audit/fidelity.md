@@ -183,3 +183,19 @@ frame: the character on the left, everything below the horizon black.
   black picture); the next shot then starts from that EV, white until it adapts. The white frame
   is a consequence of the black water: one defect, not two.
 Next: probe R6 on the water's own passes.
+
+### F3 so far (xr98, xr99)
+- The remap view is R16_UINT: the probe prints view words in hex, `[39, 1, 1688, ...]` is format
+  0x39 = 57 (the console header numbers DXGI formats as the PC does: R32_TYPELESS 39, R16_UINT
+  57), 2126 elements of 2 bytes = 0x109c, the resource's width. The renderer's element (2) and
+  bound are right. Read as u16 (xr99), its entries are dense indices, the same on CPU and GPU:
+  the remap is not the cause.
+- The palette rows are distinct bones.
+- The skinning's outputs, from the program's used-resource list: two raw unordered views of the
+  root-slot-0 table at dwords 192 and 200 (records 24 and 25, u7 and u8); its four stores take
+  their descriptors at the table's bytes 0x300 and 0x320. Constant-buffer dword 16 is the heap
+  index of the vertex stream it reads. Our translation keeps the stores (56 stores by physical
+  address in its SPIR-V, at the address the slot's record gives).
+- The probe's trace and watch read only the first records of each table (8 in the trace, 16 in
+  the watch until 3dd6445), so records 24 and 25 and their writes never showed: the "no such
+  view" and "last writer: none" lines of xr98/xr99 are that limit, not evidence. xr100 reads them.
