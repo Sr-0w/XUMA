@@ -2534,7 +2534,10 @@ fn rdna_forms_give_what_the_spelled_out_ones_give() {
             written.push(shader.dxil.clone());
             run_cases_on(&shader, &cases, &[("hardware", false)], |label, _, _, r| got.entry(label.to_owned()).or_default()[k].push(r));
         }
-        assert_ne!(written[0], written[1], "{name}: written alike");
+        // (By a constant, DX9_SEEN writes the rule out on every host: the spelled-out form.)
+        if name != "mul_legacy by a constant" {
+            assert_ne!(written[0], written[1], "{name}: written alike");
+        }
         for (label, [without, with]) in &got {
             for (case, (&was, &is)) in cases.iter().zip(without.iter().zip(with)) {
                 let (x, y) = (f32::from_bits(was), f32::from_bits(is));
@@ -2894,6 +2897,34 @@ fn legacy_multiply_zero_times_anything_is_plus_zero() {
         }
         assert!(same_float(got, want), "{backend}: v_mac_legacy_f32 {a:?} * {b:?} + {c:?}: {got:#010x} ({}), want {want:#010x}", f32::from_bits(got));
     });
+}
+
+/// `v_mul_legacy_f32` by a constant factor (the inline constants 2.0 and -2.0): +0 for a zero
+/// of either sign, where a plain product gives the sign of `x * k` (`XUMA_LOWER` DX9_SEEN writes
+/// the rule out; without the switch the zero may have either sign).
+#[test]
+fn legacy_multiply_by_a_constant_is_plus_zero_for_a_zero_factor() {
+    let f = f32::to_bits;
+    let floats = [0.0f32, -0.0, 1.0, -1.0, 2.5, -0.75, 3e38, -3e38, f32::INFINITY, f32::NEG_INFINITY, f32::NAN];
+    let cases: Vec<[u32; 4]> = floats.iter().map(|&a| [f(a), 0, 0, 0]).collect();
+    for bits in [super::lowering::DEFAULT, super::lowering::DEFAULT & !super::lowering::DX9_SEEN] {
+        let exact = bits & super::lowering::DX9_SEEN != 0;
+        for (operand, k) in [(244u16, 2.0f32), (245, -2.0)] {
+            // v0 = k * v1 (legacy)
+            let body = [vop2(0x07, 0, operand, 1)];
+            let shader = super::with_lowering(bits, || build_valu_cs(&body));
+            run_cases(&shader, &cases, |backend, _, inp, got| {
+                let a = f32::from_bits(inp[0]);
+                let want = f(if a == 0.0 { 0.0 } else { a * k });
+                let either_zero = want == 0 && got == 0x8000_0000;
+                // (The D3D12 hosts' compilers are their own: a zero of the other sign is theirs.)
+                assert!(
+                    same_float(got, want) || either_zero && (!exact || backend != "vulkan"),
+                    "{backend}: v_mul_legacy_f32 of {a:?} by {k:?} (lowering {bits}): {got:#010x}, want {want:#010x}"
+                );
+            });
+        }
+    }
 }
 
 /// `v_mul_legacy_f32` where a factor is an integer converted to float (`v_cvt_f32_i32`,

@@ -5109,6 +5109,14 @@ impl<'a> Lower<'a> {
             // instruction either way, whose zero is +0 as the console's; their plain product's
             // zero has the sign of its factors.)
             let both = fa && fb && !(super::lowering() & super::lowering::DX9_SEEN != 0 && host_rdna() & super::rdna::DX9_MUL != 0);
+            // (DX9_SEEN: by a constant the product's zero is +0 too, as the console's: the plain
+            // product's has the sign of `x * k`. The idiom with a constant folds to a form the
+            // driver does not know, so the rule is written out: a compare and a select.)
+            if a != b && super::lowering() & super::lowering::DX9_SEEN != 0 && (not_zero(self, a) || not_zero(self, b)) {
+                let x = if not_zero(self, a) { b } else { a };
+                let z = self.s.m.cmp(c, pred::OEQ, x, zero);
+                return self.s.m.select(c, z, zero, m);
+            }
             if a == b || both || not_zero(self, a) || not_zero(self, b) {
                 return m;
             }
