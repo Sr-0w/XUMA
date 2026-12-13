@@ -16082,6 +16082,7 @@ mod tests {
             inputs: vec![entry(0, 0, true), entry(3, 3, true), entry(5, 6, true)],
             input_addr: 0,
             db_shader_control: 0,
+            cb_shader_mask: 0xF,
             patches: vec![],
         };
         let sig: Vec<_> = [0, 1, 3, 4, 5, 6, 7].map(element).into();

@@ -6,7 +6,8 @@
 //! `v_interp_p2` (and their f16 forms) evaluate an attribute from a pair of
 //! barycentrics; `v_interp_mov` reads one vertex's value. After the 32-bit
 //! export patch ([`NativeProgram::patched_code`]) exports carry plain
-//! 32-bit values: `mrt<n>` is render target n, `mrtz` depth, stencil and
+//! 32-bit values: `mrt<k>` is the k-th render target `CB_SHADER_MASK`
+//! enables ([`Target::Color`] holds the target), `mrtz` depth, stencil and
 //! sample mask, `null` nothing. A lane whose EXEC bit is clear at the
 //! export that ends the program (`done`) is discarded: that export's guard
 //! after structurisation.
@@ -34,7 +35,7 @@
 use crate::ShaderError;
 use crate::gfx10::{Fields, Operand};
 use crate::ir::{Exit, Inst, Program, Reg, Value, operand_reads};
-use crate::native::{HwStage, NativeProgram, PsInput, StageIo, Usage};
+use crate::native::{HwStage, NativeProgram, PsInput, StageIo, Usage, color_target};
 use crate::resource::Site;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,6 +148,8 @@ pub enum Interp {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Target {
+    /// A render target (the signature's `SV_Target` row), not the export
+    /// slot: see [`color_target`].
     Color(u8),
     /// Depth, stencil, sample mask (channels as `DB_SHADER_CONTROL` enables).
     Depth,
@@ -427,7 +430,21 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
                     ..
                 } => {
                     let target = match *target {
-                        t @ 0..=7 => Target::Color(t),
+                        // Colour exports are numbered densely over the
+                        // targets CB_SHADER_MASK enables.
+                        slot @ 0..=7 => {
+                            let StageIo::Ps { cb_shader_mask, .. } = native.io else {
+                                return Err(unsupported(at, "a colour export outside a pixel program"));
+                            };
+                            let t = color_target(cb_shader_mask, slot).ok_or(unsupported(
+                                at,
+                                "a colour export past the targets CB_SHADER_MASK enables",
+                            ))?;
+                            if cb_shader_mask >> (4 * t) & 0xF != 0xF {
+                                return Err(unsupported(at, "a colour target with a partial channel mask"));
+                            }
+                            Target::Color(t)
+                        }
                         8 => Target::Depth,
                         9 => Target::Null,
                         t @ 12..=16 => Target::Position(t - 12),
@@ -673,6 +690,7 @@ mod tests {
                 inputs,
                 input_addr,
                 db_shader_control: 0,
+                cb_shader_mask: 0xF,
                 patches: Vec::<ExportPatch>::new(),
             },
             code: vec![],
@@ -735,6 +753,37 @@ mod tests {
             (Target::Color(0), true, false)
         );
         assert_eq!(e.values[0], p.blocks[0].insts[1].write(Reg::V(2)));
+    }
+
+    /// A pixel program writing targets 0, 2 and 4 exports `mrt0..2`; the
+    /// colour block hands export k to the k-th target CB_SHADER_MASK enables.
+    #[test]
+    fn colour_exports_go_to_the_enabled_targets_in_order() {
+        let p = program(&[
+            0xF800_000F,
+            0x0000_0000, // exp mrt0, v0, v0, v0, v0
+            0xF800_001F,
+            0x0101_0101, // exp mrt1, v1, v1, v1, v1
+            0xF800_182F,
+            0x0202_0202, // exp mrt2, v2, v2, v2, v2 done vm
+            S_ENDPGM,
+        ]);
+        let with_mask = |mask| {
+            let mut native = pixel(vec![], 2);
+            let StageIo::Ps { cb_shader_mask, .. } = &mut native.io else {
+                unreachable!()
+            };
+            *cb_shader_mask = mask;
+            raise(&p, &native)
+        };
+        let targets = |io: Io| io.exports.iter().map(|e| e.target).collect::<Vec<_>>();
+        let colour = |t: [u8; 3]| t.map(Target::Color).to_vec();
+        assert_eq!(targets(with_mask(0x0F_0F0F).unwrap()), colour([0, 2, 4]));
+        assert_eq!(targets(with_mask(0xFFF).unwrap()), colour([0, 1, 2]));
+        // Fewer targets enabled than exports, or a partial channel nibble:
+        // not a program the console compiler makes; said, not guessed.
+        assert!(with_mask(0xF0F).is_err());
+        assert!(with_mask(0x0F_030F).is_err());
     }
 
     #[test]

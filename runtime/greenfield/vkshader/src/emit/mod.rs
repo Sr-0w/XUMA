@@ -1760,6 +1760,7 @@ mod tests {
                     }],
                     input_addr: 2,
                     db_shader_control: 0,
+                    cb_shader_mask: 0xF,
                     patches: vec![],
                 },
                 code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
@@ -1805,6 +1806,150 @@ mod tests {
             "clamp saturates the result"
         );
         assert!(!low.contains("dx.op.unary.f32(i32 7"));
+    }
+
+    /// A pixel program writing SV_Target0, 2 and 4 (CB_SHADER_MASK 0x0F0F0F)
+    /// exports `mrt0..2`: each export stores to its own target's output.
+    #[cfg(windows)]
+    #[test]
+    fn compacted_colour_exports_store_to_the_enabled_targets() {
+        let words = [
+            0x7E02_02F2u32, // v_mov_b32 v1, 1.0
+            0x7E04_02F4,    // v_mov_b32 v2, 2.0
+            0x7E06_02F6,    // v_mov_b32 v3, 4.0
+            0xF800_000F,
+            0x0101_0101, // exp mrt0, v1, v1, v1, v1
+            0xF800_001F,
+            0x0202_0202, // exp mrt1, v2, v2, v2, v2
+            0xF800_182F,
+            0x0303_0303, // exp mrt2, v3, v3, v3, v3 done vm
+            0xBF81_0000,
+        ];
+        let native = super::NativeProgram {
+            stage: super::HwStage::Ps,
+            wave64: false,
+            vgprs: 4,
+            layout: vec![],
+            used: vec![],
+            io: crate::native::StageIo::Ps {
+                inputs: vec![],
+                input_addr: 2,
+                db_shader_control: 0,
+                cb_shader_mask: 0x0F_0F0F,
+                patches: vec![],
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let target = |n: u32| SigElement {
+            name: "SV_Target".into(),
+            index: n,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(n),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        };
+        let osg1 = super::container::signature(&[target(0), target(2), target(4)], false);
+        let isg1 = super::container::signature(&[], true);
+        let bytes =
+            crate::dxbc::build(&[(super::FourCC::ISG1, &isg1), (super::FourCC::OSG1, &osg1)]);
+        let c = super::Container::parse(&bytes).unwrap();
+        let p = crate::ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+        let st = crate::structure::structure(&p).unwrap();
+        let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = crate::io::raise(&p, &native).unwrap();
+        let dxil = super::emit(&c, &native, &p, &st, &io, &res).unwrap().dxil;
+        let Some(text) = dump_dxil(&dxil) else {
+            eprintln!("no dxc.exe; DXIL check skipped");
+            return;
+        };
+        // Output ids 0, 1, 2 are SV_Target0, 2 and 4: each gets its export.
+        for (id, value) in [(0, "1.000000e+00"), (1, "2.000000e+00"), (2, "4.000000e+00")] {
+            for ch in 0..4 {
+                let store = format!("storeOutput.f32(i32 5, i32 {id}, i32 0, i8 {ch}, float {value})");
+                assert!(text.contains(&store), "missing {store}
+{text}");
+            }
+        }
+    }
+
+    /// A tool (`--ignored`): every pixel program of the local shader store (read only;
+    /// `XUMA_CENSUS_STORE` else `%USERPROFILE%/.local/share/xuma/shader-store`) whose
+    /// CB_SHADER_MASK skips targets. Checks that its colour exports are numbered densely, that
+    /// the enabled targets are its signature's targets, and that its translation stores every
+    /// target. `XUMA_EXPORT_PROGRAM=<hash prefix>` keeps one program and prints its stores. Prints
+    /// counts and short hashes only.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "a tool: reads the local shader store"]
+    fn the_store_compacted_colour_exports() {
+        let dir = crate::env_var_os("XUMA_CENSUS_STORE")
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("USERPROFILE")
+                    .map(|h| std::path::PathBuf::from(h).join(".local/share/xuma/shader-store"))
+            })
+            .expect("a store");
+        let only = std::env::var("XUMA_EXPORT_PROGRAM").ok();
+        let mut found: Vec<(String, Vec<u8>)> = Vec::new();
+        let (mut pixels, mut dense) = (0usize, 0usize);
+        vkback::shaderdb::with_readonly(&dir.join("source.sqlite"), vkback::shaderdb::Kind::Source, |db| {
+            for (stage, hash, _) in db.containers()? {
+                if stage != "pixel" || only.as_ref().is_some_and(|o| !hash.starts_with(o.as_str())) {
+                    continue;
+                }
+                let Some(bytes) = db.container(&stage, &hash)? else { continue };
+                let progs = crate::Container::parse(&bytes)
+                    .ok()
+                    .and_then(|c| c.part(crate::FourCC::DXIL).map(|p| crate::native_programs(p.data)));
+                let Some(Ok(progs)) = progs else { continue };
+                pixels += 1;
+                for p in &progs {
+                    let crate::native::StageIo::Ps { cb_shader_mask, patches, .. } = &p.io else { continue };
+                    let enabled: Vec<u8> =
+                        (0..8).map_while(|k| crate::native::color_target(*cb_shader_mask, k)).collect();
+                    let slots: Vec<u8> = patches.iter().map(|x| x.mrt).collect();
+                    assert_eq!(slots, (0..enabled.len() as u8).collect::<Vec<_>>(), "{}", &hash[..16]);
+                    if enabled.iter().enumerate().all(|(k, &t)| usize::from(t) == k) {
+                        dense += 1;
+                    } else {
+                        found.push((hash.to_string(), bytes.clone()));
+                    }
+                }
+            }
+            Ok(())
+        })
+        .expect("the store's source database");
+        let mut checked = 0;
+        for (hash, bytes) in &found {
+            let shader = super::translate(bytes).unwrap_or_else(|e| panic!("{}: {e}", &hash[..16]));
+            let Some(text) = dump_dxil(&shader.dxil) else {
+                eprintln!("no dxc.exe; stores not checked");
+                break;
+            };
+            let c = crate::Container::parse(bytes).unwrap();
+            let natives = crate::native_programs(c.part(crate::FourCC::DXIL).unwrap().data).unwrap();
+            let crate::native::StageIo::Ps { cb_shader_mask, .. } = natives[0].io else { unreachable!() };
+            let targets = (0..8).map_while(|k| crate::native::color_target(cb_shader_mask, k)).count();
+            // Output ids 0..targets are the SV_Target elements, in row order.
+            for id in 0..targets {
+                let store = format!("@dx.op.storeOutput.f32(i32 5, i32 {id}, ");
+                assert!(text.contains(&store), "{}: output {id} never stored", &hash[..16]);
+            }
+            if only.is_some() {
+                for line in text.lines().filter(|l| l.contains("storeOutput") || l.contains("SV_Target")) {
+                    println!("{}", line.trim());
+                }
+            }
+            checked += 1;
+        }
+        println!(
+            "{pixels} pixel containers: {dense} programs with dense targets, {} with skipped targets, {checked} translated and checked",
+            found.len()
+        );
     }
 
     #[test]
@@ -1874,6 +2019,7 @@ mod tests {
                 inputs: vec![],
                 input_addr: 0,
                 db_shader_control: 0,
+                cb_shader_mask: 0xF,
                 patches: vec![],
             },
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
@@ -1968,6 +2114,7 @@ mod tests {
                 inputs: vec![],
                 input_addr: 0,
                 db_shader_control: 0,
+                cb_shader_mask: 0xF,
                 patches: vec![],
             },
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
@@ -2058,6 +2205,7 @@ mod tests {
                     inputs: vec![],
                     input_addr: 0,
                     db_shader_control,
+                    cb_shader_mask: 0xF,
                     patches: vec![],
                 },
                 code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
@@ -2197,6 +2345,7 @@ mod tests {
                     inputs: vec![],
                     input_addr: 0,
                     db_shader_control: 0,
+                    cb_shader_mask: 0xF,
                     patches: vec![],
                 },
                 code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
@@ -2298,6 +2447,7 @@ mod tests {
                 inputs: vec![],
                 input_addr: 0,
                 db_shader_control: 0,
+                cb_shader_mask: 0xF,
                 patches: vec![],
             },
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
@@ -2596,6 +2746,7 @@ mod tests {
                 inputs: vec![],
                 input_addr,
                 db_shader_control: 0,
+                cb_shader_mask: 0xF,
                 patches: vec![],
             },
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
@@ -2940,6 +3091,7 @@ mod tests {
                     }],
                     input_addr,
                     db_shader_control: 0,
+                    cb_shader_mask: 0xF,
                     patches: vec![],
                 },
                 code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
@@ -3012,6 +3164,7 @@ mod tests {
                 }],
                 input_addr: 0,
                 db_shader_control: 0,
+                cb_shader_mask: 0xF,
                 patches: vec![],
             },
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
@@ -3184,6 +3337,7 @@ mod barycentric_tests {
                 }],
                 input_addr,
                 db_shader_control: 0,
+                cb_shader_mask: 0xF,
                 patches: vec![],
             },
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),

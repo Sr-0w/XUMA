@@ -35,9 +35,13 @@
 //!             mask, u8 attribute (v_interp `attr`), u8 default, u8 second
 //!             row (of a packed pair), u8 parameter slot, u8 flags (bit 0
 //!             flat, 1 linear, 3 fp16, 4 fp16 packed); E+0x124 u32 count
-//!     E+0x134 u32 SPI_PS_INPUT_ADDR, E+0x138 u32 DB_SHADER_CONTROL
+//!     E+0x128 u32 SPI_SHADER_PGM_RSRC2_PS, E+0x12c SPI_SHADER_Z_FORMAT,
+//!     E+0x130 SPI_PS_IN_CONTROL, E+0x134 SPI_PS_INPUT_ADDR,
+//!     E+0x138 DB_SHADER_CONTROL, E+0x13c CB_SHADER_MASK
 //!     E+0x148 u32 export patch size (dwords), E+0x14c 8 patches, one per
-//!             MRT: u32 code offset (dwords, -1 none), then the export code
+//!             colour export slot (`exp mrt<k>`, k counting the targets
+//!             CB_SHADER_MASK enables): u32 code offset (dwords, -1 none),
+//!             then the export code
 //!             for each color format in 10 slots of 10 dwords (ZERO, 32_R,
 //!             32_GR, 32_AR, FP16, UNORM16, SNORM16, UINT16, SINT16, 32_ABGR)
 //! VS  E+0x24  32 inputs of 5 B: u8 usage, u8 row, u8 channel mask, u8 VGPR
@@ -108,6 +112,7 @@ const PS_INPUTS: usize = 0x24;
 const PS_INPUT_COUNT: usize = 0x124;
 const PS_INPUT_ADDR: usize = 0x134;
 const PS_DB_SHADER_CONTROL: usize = 0x138;
+const PS_CB_SHADER_MASK: usize = 0x13c;
 const PS_PATCH_SIZE: usize = 0x148;
 const PS_PATCHES: usize = 0x14c;
 const PATCH_SLOT_DWORDS: usize = 10;
@@ -257,8 +262,21 @@ pub struct VsOutput {
 }
 
 /// The export code of one render target for its full 32-bit format.
+/// The render target colour export slot `slot` (`exp mrt<slot>`) writes:
+/// the `slot`-th target whose `CB_SHADER_MASK` nibble is set. The console
+/// compiler numbers a pixel program's colour exports densely over the
+/// targets it writes, and the colour block hands the k-th export to the
+/// k-th enabled target; with targets 0, 2 and 4 enabled, `mrt1` is target 2.
+/// `None`: fewer targets are enabled.
+pub fn color_target(cb_shader_mask: u32, slot: u8) -> Option<u8> {
+    (0..8u8)
+        .filter(|&t| cb_shader_mask >> (4 * t) & 0xF != 0)
+        .nth(usize::from(slot))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExportPatch {
+    /// The export slot (`exp mrt<slot>`), not the render target.
     pub mrt: u8,
     /// Where it goes in the code, in dwords.
     pub offset: u32,
@@ -280,6 +298,10 @@ pub enum StageIo {
         input_addr: u32,
         /// `DB_SHADER_CONTROL`: depth export, kill.
         db_shader_control: u32,
+        /// `CB_SHADER_MASK`: a channel nibble per render target the program
+        /// writes. Colour exports are compacted: `exp mrt<k>` goes to the
+        /// k-th target enabled here ([`color_target`]).
+        cb_shader_mask: u32,
         patches: Vec<ExportPatch>,
     },
     Cs(ComputeIo),
@@ -804,6 +826,7 @@ fn ps_io(data: &[u8], code_len: usize) -> Result<StageIo, ShaderError> {
         inputs,
         input_addr: u32_at(data, PS_INPUT_ADDR)?,
         db_shader_control: u32_at(data, PS_DB_SHADER_CONTROL)?,
+        cb_shader_mask: u32_at(data, PS_CB_SHADER_MASK)?,
         patches,
     })
 }
@@ -989,6 +1012,7 @@ mod tests {
                         inputs: vec![],
                         input_addr: 0,
                         db_shader_control: 0,
+                        cb_shader_mask: 0,
                         patches: vec![],
                     },
                     code: PS_CODE.to_vec()
@@ -1068,6 +1092,8 @@ mod tests {
         blob[e + PS_INPUTS..][..8].copy_from_slice(&[6, 1, 3, 0, 0, 0, 1, 1]);
         blob[e + PS_INPUT_COUNT..][..4].copy_from_slice(&1u32.to_le_bytes());
         blob[e + PS_INPUT_ADDR..][..4].copy_from_slice(&2u32.to_le_bytes());
+        // Targets 0 and 2 written: the second export slot is target 2.
+        blob[e + PS_CB_SHADER_MASK..][..4].copy_from_slice(&0xF0Fu32.to_le_bytes());
         blob[e + PS_PATCH_SIZE..][..4].copy_from_slice(&2u32.to_le_bytes());
         // MRT1 at dword 1: the 32_ABGR variant is `exp mrt1 v0-v3 done`.
         let patch = e + PS_PATCHES + PATCH_BYTES;
@@ -1079,12 +1105,14 @@ mod tests {
         let StageIo::Ps {
             inputs,
             input_addr,
+            cb_shader_mask,
             patches,
             ..
         } = &p.io
         else {
             panic!("{:?}", p.io)
         };
+        assert_eq!(*cb_shader_mask, 0xF0F);
         let input = PsInput {
             usage: Usage::Generic,
             row: 1,
@@ -1105,6 +1133,18 @@ mod tests {
 
         blob[patch..][..4].copy_from_slice(&3u32.to_le_bytes());
         assert!(native_programs(&part(&[(KIND_NATIVE, &xbch(&blob))])).is_err());
+    }
+
+    /// Export slot k is the k-th target `CB_SHADER_MASK` enables (the console
+    /// runtime fills SPI_SHADER_COL_FORMAT so, one nibble per enabled target).
+    #[test]
+    fn colour_export_slots_count_the_enabled_targets() {
+        let targets = |mask| (0..8).map(|k| color_target(mask, k)).collect::<Vec<_>>();
+        let none = [None; 5];
+        assert_eq!(targets(0x0F_0F0F), [&[Some(0), Some(2), Some(4)][..], &none].concat());
+        assert_eq!(targets(0xFFF)[..4], [Some(0), Some(1), Some(2), None]);
+        assert_eq!(targets(0xF000_000F)[..3], [Some(0), Some(7), None]);
+        assert_eq!(targets(0), [None; 8]);
     }
 
     #[test]

@@ -26,7 +26,7 @@ pub mod structure;
 /// translated before is kept across the rebuild. `xuma shaders`
 /// translates again what an earlier build of the translator cached and says
 /// how many came out different: if any did, the bump was due.
-pub const TRANSLATOR_VERSION: u32 = 15;
+pub const TRANSLATOR_VERSION: u32 = 18;
 
 pub(crate) fn env_var(key: &str) -> Result<String, std::env::VarError> {
     let suffix = key
