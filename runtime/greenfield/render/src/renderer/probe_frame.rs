@@ -397,8 +397,8 @@ impl Renderer {
 /// table's record k at handle + 32 k with no bound but its own declarations (a skinning
 /// dispatch's outputs are records 24 and 25), so 16 left programs' later views, and their
 /// unordered writes, out of the watch and its write log ("last writer: none").
-const DRAW_RECORDS: u32 = 64;
-const DISPATCH_RECORDS: u32 = 64;
+const DRAW_RECORDS: u32 = 128;
+const DISPATCH_RECORDS: u32 = 128;
 
 impl Renderer {
     /// The title's stores the page guards saw (a `WRITTEN` batch at stream position `seq`), kept
