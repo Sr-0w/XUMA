@@ -72,7 +72,11 @@ impl Ring {
             }
         }
         let need = size.max(self.chunk);
-        let reuse = (0..self.chunks.len()).find(|&i| i != self.cur && self.chunks[i].1 <= done && self.chunks[i].0.size >= need);
+        // An idle whole chunk first, then an idle chunk made for one request under pressure that
+        // holds this one (such chunks are never given back: reusing them keeps their count to
+        // the pressure's worst moment; no chunk is removed, the round's leases name them by index).
+        let idle = |i: usize, n: u64| i != self.cur && self.chunks[i].1 <= done && self.chunks[i].0.size >= n;
+        let reuse = (0..self.chunks.len()).find(|&i| idle(i, need)).or_else(|| (0..self.chunks.len()).find(|&i| idle(i, size)));
         let i = match reuse {
             Some(i) => i,
             None => {
@@ -80,12 +84,16 @@ impl Ring {
                 let (g, account, usage, place) = (sp.g, umem::budget::Account::RtScratch, self.usage, self.place);
                 let room = &mut *sp.room;
                 let why = std::cell::RefCell::new(String::new());
-                let (b, _) = crate::rt::place_chunk(
-                    || g.buffer_within(account, need, usage, place).map_err(|e| *why.borrow_mut() = e).ok().flatten(),
-                    || room(umem::Kind::Vram, need),
-                    || g.buffer_within(account, need, usage, Place::Host).map_err(|e| *why.borrow_mut() = e).ok().flatten(),
-                )
-                .ok_or_else(|| format!("{}: {need} B: no room on the card after the reclaimer, none in the PC's memory {}", self.account, why.borrow()))?;
+                // A whole chunk first, then the request alone when no place holds a chunk
+                // (`rt::chunk_sizes`).
+                let (b, _, _) = crate::rt::place_sized(size, need, |n| {
+                    crate::rt::place_chunk(
+                        || g.buffer_within(account, n, usage, place).map_err(|e| why.borrow_mut().push_str(&format!("{n} B: {e}; "))).ok().flatten(),
+                        || room(umem::Kind::Vram, n),
+                        || g.buffer_within(account, n, usage, Place::Host).map_err(|e| why.borrow_mut().push_str(&format!("{n} B in the PC's memory: {e}; "))).ok().flatten(),
+                    )
+                })
+                .ok_or_else(|| format!("{}: {size} B: no room on the card after the reclaimer, none in the PC's memory {}", self.account, why.borrow()))?;
                 self.chunks.push((b, 0));
                 self.chunks.len() - 1
             }

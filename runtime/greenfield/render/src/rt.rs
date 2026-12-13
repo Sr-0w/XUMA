@@ -407,6 +407,22 @@ pub(crate) fn place_chunk<B>(mut card: impl FnMut() -> Option<B>, mut room: impl
     pc().map(|b| (b, Placed::Pc))
 }
 
+/// The sizes an RT allocation of `size` bytes tries, in this order: a whole chunk (several
+/// requests share it), then, when no place holds a whole chunk, exactly what the request needs.
+/// Under pressure a chunk can be refused everywhere while the request alone fits: xr98 refused 85
+/// builds on 64 MiB chunks (card and PC), their addresses named nothing, and the 334 instances
+/// naming them were unresolved (missing walls and objects in every ray). Pure: tested alone.
+pub(crate) fn chunk_sizes(size: u64, chunk: u64) -> impl Iterator<Item = u64> {
+    let whole = size.max(chunk);
+    std::iter::once(whole).chain((size < whole).then_some(size))
+}
+
+/// [`place_chunk`] for each of [`chunk_sizes`] in turn: the first placed, with its size; else the
+/// reasons `make` gave. `make(bytes)` is `place_chunk` over the three places for that size.
+pub(crate) fn place_sized<B>(size: u64, chunk: u64, mut make: impl FnMut(u64) -> Option<(B, Placed)>) -> Option<(B, Placed, u64)> {
+    chunk_sizes(size, chunk).find_map(|n| make(n).map(|(b, p)| (b, p, n)))
+}
+
 struct AsHeap {
     chunks: Vec<Option<(Buffer, FreeList)>>,
     chunk: u64,
@@ -416,6 +432,8 @@ struct AsHeap {
     /// chunks the reclaimer made room for.
     host_chunks: u64,
     reclaimed_chunks: u64,
+    /// Chunks of exactly one request's size: no place held a whole chunk.
+    exact_chunks: u64,
 }
 
 impl AsHeap {
@@ -427,25 +445,29 @@ impl AsHeap {
                 return Ok((i, at));
             }
         }
-        let n = size.max(self.chunk);
         let usage = vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR;
         let acct = umem::budget::Account::RtStructure;
         let why = std::cell::RefCell::new(String::new());
         let g = sp.g;
         let room = &mut *sp.room;
-        let (b, at) = place_chunk(
-            || g.buffer_within(acct, n, usage, Place::Device).map_err(|e| *why.borrow_mut() = e).ok().flatten(),
-            || room(umem::Kind::Vram, n),
-            || g.buffer_within(acct, n, usage, Place::Host).map_err(|e| why.borrow_mut().push_str(&format!("; in the PC's memory: {e}"))).ok().flatten(),
-        )
+        let (b, at, n) = place_sized(size, self.chunk, |n| {
+            place_chunk(
+                || g.buffer_within(acct, n, usage, Place::Device).map_err(|e| why.borrow_mut().push_str(&format!("{n} B on the card: {e}; "))).ok().flatten(),
+                || room(umem::Kind::Vram, n),
+                || g.buffer_within(acct, n, usage, Place::Host).map_err(|e| why.borrow_mut().push_str(&format!("{n} B in the PC's memory: {e}; "))).ok().flatten(),
+            )
+        })
         .ok_or_else(|| {
             let w = why.borrow().clone();
-            if w.is_empty() { format!("{n} B: no room on the card after the reclaimer, none in the PC's memory") } else { w }
+            if w.is_empty() { format!("{size} B: no room on the card after the reclaimer, none in the PC's memory") } else { w }
         })?;
         match at {
             Placed::Pc => self.host_chunks += 1,
             Placed::CardReclaimed => self.reclaimed_chunks += 1,
             Placed::Card => {}
+        }
+        if n < self.chunk {
+            self.exact_chunks += 1;
         }
         let mut free = FreeList::new(b.size);
         let at = free.alloc(size).expect("a fresh chunk holds its first structure");
@@ -539,6 +561,8 @@ pub struct RtStats {
     /// compensating last step, never the normal path), and chunks the reclaimer made room for.
     pub host_chunks: u64,
     pub reclaimed_chunks: u64,
+    /// Structure chunks of one request's size, made when no place held a whole chunk.
+    pub exact_chunks: u64,
 }
 
 /// The hardware-RT manager (front thread only).
@@ -578,6 +602,9 @@ pub struct Rt {
     /// address a structure was ever built at: what an unresolved instance's key was (bounded).
     forgotten_at: std::collections::HashSet<u64>,
     built_at: std::collections::HashSet<u64>,
+    /// Console addresses whose last build was refused (its address names nothing): an unresolved
+    /// instance naming one is that refusal's consequence, not a structure the title never built.
+    refused_at: std::collections::HashSet<u64>,
     pub stats: RtStats,
     compacting_own: bool,
     /// The first reason a build or copy was refused (the report says it).
@@ -674,7 +701,7 @@ impl Rt {
             accel,
             inputs_pipeline,
             inputs_layout,
-            heap: AsHeap { chunks: Vec::new(), chunk: 64 << 20, bad_frees: 0, host_chunks: 0, reclaimed_chunks: 0 },
+            heap: AsHeap { chunks: Vec::new(), chunk: 64 << 20, bad_frees: 0, host_chunks: 0, reclaimed_chunks: 0, exact_chunks: 0 },
             ring: Ring::new("xuma rt inputs", usage, vk::BufferUsageFlags2KHR::empty(), Place::Device, 32 << 20),
             upload: Ring::new("xuma rt jobs", usage, vk::BufferUsageFlags2KHR::empty(), Place::Upload, 4 << 20),
             scratch_align: u64::from(props.min_acceleration_structure_scratch_offset_alignment).max(256),
@@ -696,6 +723,7 @@ impl Rt {
             counters,
             forgotten_at: std::collections::HashSet::new(),
             built_at: std::collections::HashSet::new(),
+            refused_at: std::collections::HashSet::new(),
             stats: RtStats::default(),
             compacting_own: false,
             first_error: None,
@@ -716,6 +744,13 @@ impl Rt {
         self.done = done;
         self.round += 1;
         self.collect(g, done);
+    }
+
+    /// `dest`'s build was refused (bounded, for the report's unresolved sample).
+    fn note_refused(&mut self, dest: u64) {
+        if self.refused_at.len() < 1 << 20 {
+            self.refused_at.insert(dest);
+        }
     }
 
     fn refuse(&mut self, why: impl FnOnce() -> String) {
@@ -923,6 +958,7 @@ impl Rt {
                     // addresses name nothing.
                     for b in builds {
                         self.forget(b.dest, &mut call.rec.table);
+                        self.note_refused(b.dest);
                     }
                     self.stats.builds_failed += builds.len() as u64;
                     self.refuse(|| format!("inputs table: {e}"));
@@ -957,6 +993,7 @@ impl Rt {
                     if self.built_at.len() < 1 << 20 {
                         self.built_at.insert(b.dest);
                     }
+                    self.refused_at.remove(&b.dest);
                     self.publish(b.dest, s, &mut call.rec);
                     self.register(b.dest, position);
                 }
@@ -973,6 +1010,7 @@ impl Rt {
                         self.discard(s);
                     }
                     self.forget(b.dest, &mut call.rec.table);
+                    self.note_refused(b.dest);
                     self.stats.builds_failed += 1;
                     self.refuse(|| format!("build at {:#x}: {e}", b.dest));
                 }
@@ -1262,6 +1300,7 @@ impl Rt {
         }
         self.publish(dest, named, &mut rec);
         self.register(dest, position);
+        self.refused_at.remove(&dest);
         rec
     }
 
@@ -1396,6 +1435,7 @@ impl Rt {
         self.stats.bytes_given_back += self.heap.trim(g, pressure);
         self.stats.host_chunks = self.heap.host_chunks;
         self.stats.reclaimed_chunks = self.heap.reclaimed_chunks;
+        self.stats.exact_chunks = self.heap.exact_chunks;
         // SAFETY: host-coherent counters the shader adds to; read as they are now.
         let c = unsafe { std::slice::from_raw_parts(self.counters.ptr.cast::<u32>(), 5) };
         for k in 0..4 {
@@ -1422,7 +1462,15 @@ impl Rt {
                 let i = bottoms.partition_point(|&a| a < key);
                 let below = i.checked_sub(1).map(|j| bottoms[j]);
                 let above = bottoms.get(i).copied();
-                let past = if self.forgotten_at.contains(&key) { "forgotten" } else if self.built_at.contains(&key) { "built, not named now" } else { "never built" };
+                let past = if self.refused_at.contains(&key) {
+                    "its build refused"
+                } else if self.forgotten_at.contains(&key) {
+                    "forgotten"
+                } else if self.built_at.contains(&key) {
+                    "built, not named now"
+                } else {
+                    "never built"
+                };
                 // The console header there (a structure the title loaded already built holds one:
                 // version word first; XDXR_VERSION_BLAS_2007 = 0x80000003, packed 0x80020006).
                 let mut hdr = [0u8; 16];
@@ -1761,6 +1809,30 @@ mod tests {
             assert_eq!(rooms.get(), usize::from(!answers[0]));
             assert_eq!(pcs.get(), usize::from(want.is_none() || want == Some(Placed::Pc)));
         }
+    }
+
+    /// Under pressure: a whole chunk first, then only the request; the request alone is tried
+    /// only when no place held the chunk, and a request of a chunk or more is tried once.
+    #[test]
+    fn an_rt_allocation_tries_a_chunk_then_its_own_size() {
+        use super::{Placed, chunk_sizes, place_sized};
+        assert_eq!(chunk_sizes(1 << 20, 64 << 20).collect::<Vec<_>>(), vec![64 << 20, 1 << 20]);
+        assert_eq!(chunk_sizes(64 << 20, 64 << 20).collect::<Vec<_>>(), vec![64 << 20]);
+        assert_eq!(chunk_sizes(80 << 20, 64 << 20).collect::<Vec<_>>(), vec![80 << 20]);
+        // xr98: the 64 MiB chunk refused everywhere, a 1 MiB structure placed on its own.
+        let mut asked = Vec::new();
+        let got = place_sized(1 << 20, 64 << 20, |n| {
+            asked.push(n);
+            (n <= 4 << 20).then_some((n, Placed::CardReclaimed))
+        });
+        assert_eq!(got, Some((1 << 20, Placed::CardReclaimed, 1 << 20)));
+        assert_eq!(asked, vec![64 << 20, 1 << 20]);
+        // A chunk that fits is taken whole, the request alone never asked.
+        let mut asked = Vec::new();
+        assert_eq!(place_sized(1 << 20, 64 << 20, |n| { asked.push(n); Some((n, Placed::Card)) }).map(|g| g.2), Some(64 << 20));
+        assert_eq!(asked, vec![64 << 20]);
+        // Nothing anywhere: refused after both.
+        assert_eq!(place_sized(1 << 20, 64 << 20, |_| None::<(u64, Placed)>), None);
     }
 
     /// The postbuild answers of a built structure: a compactable bottom level's compacted size from
