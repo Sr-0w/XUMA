@@ -889,7 +889,9 @@ impl Renderer {
             .filter_map(|s| {
                 let (what, a, cpu) = asked.get(s.draw as usize)?;
                 let gpu = data.get(s.offset as usize..s.offset as usize + s.w as usize)?;
-                let agree = if gpu == &cpu[..] { "cpu and gpu SAME" } else { "cpu and gpu DIFFER" };
+                // An empty CPU read is one the title's CPU address could not serve (GPU-only
+                // memory): not a difference.
+                let agree = if cpu.is_empty() { "cpu UNREADABLE (gpu only)" } else if gpu == &cpu[..] { "cpu and gpu SAME" } else { "cpu and gpu DIFFER" };
                 Some(format!("watch gpu at draw {what} ({a:#x}): {agree} | gpu {} | cpu {}", crate::probe::float4_rows(gpu), crate::probe::float4_rows(cpu)))
             })
             .collect();
