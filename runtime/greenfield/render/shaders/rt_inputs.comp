@@ -30,7 +30,9 @@ layout(push_constant) uniform P {
     uint64_t jobs;
     uint64_t counters; // [0] triangles out of range, [1] meshlet triangles out of range,
                        // [2] vertices not finite or too far, [3] quantised headers not finite,
-                       // [4] instances of unknown structures
+                       // [4] instances of unknown structures; [24..29] instances with
+                       // FORCE_OPAQUE, FORCE_NON_OPAQUE, CULL_DISABLE, FRONT_CCW, a rebraid
+                       // hint, mask 0 (a census)
     uint job_count;
     uint total;
     uint row;          // invocations per row of the grid
@@ -247,6 +249,17 @@ void main() {
         // (those bits are other extensions' there) and are dropped.
         uint w13 = word_at(at + 52u);
         d.w[13] = (w13 & 0x00FFFFFFu) | (((w13 >> 24) & 0x0Fu) << 24);
+        // The census of the instances' flags and masks (counters words 24..29), against the
+        // console's: the bits that decide opacity, culling and inclusion.
+        uint fl = w13 >> 24;
+        if (fl != 0u || (d.w[12] >> 24) == 0u) {
+            if ((fl & 4u) != 0u) count(24u);
+            if ((fl & 8u) != 0u) count(25u);
+            if ((fl & 1u) != 0u) count(26u);
+            if ((fl & 2u) != 0u) count(27u);
+            if ((fl & 0xC0u) != 0u) count(28u);
+            if ((d.w[12] >> 24) == 0u) count(29u);
+        }
         uint64_t key = uint64_t(word_at(at + 56u)) | (uint64_t(word_at(at + 60u)) << 32);
         uint row = key == 0ul ? limit : row_of(aux, limit, key);
         uint64_t host = 0ul;

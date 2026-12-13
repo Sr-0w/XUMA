@@ -563,6 +563,39 @@ pub struct RtStats {
     pub reclaimed_chunks: u64,
     /// Structure chunks of one request's size, made when no place held a whole chunk.
     pub exact_chunks: u64,
+    /// The census of what the title asked (its build descriptions, as given): triangle
+    /// geometries with and without the OPAQUE flag, with a transform, AABB geometries; top-level
+    /// instances asked; and, from the instances pass, instances with FORCE_OPAQUE,
+    /// FORCE_NON_OPAQUE, CULL_DISABLE, FRONT_COUNTERCLOCKWISE, a rebraid hint, mask 0.
+    pub census: Census,
+}
+
+/// What the title's builds asked, counted as given (see [`RtStats::census`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Census {
+    pub triangles_opaque: u64,
+    pub triangles_non_opaque: u64,
+    pub triangles_transformed: u64,
+    pub aabbs: u64,
+    pub instances: u64,
+    pub instance_flags: [u64; 6],
+}
+
+impl Census {
+    /// A bottom level's geometries, as the title described them.
+    pub fn bottom(&mut self, geometries: &[Geometry]) {
+        for g in geometries {
+            match g.kind {
+                0 if g.flags & 1 != 0 => self.triangles_opaque += 1,
+                0 => self.triangles_non_opaque += 1,
+                1 => self.aabbs += 1,
+                _ => {}
+            }
+            if g.kind == 0 && g.transform() != 0 {
+                self.triangles_transformed += 1;
+            }
+        }
+    }
 }
 
 /// The hardware-RT manager (front thread only).
@@ -971,6 +1004,11 @@ impl Rt {
         let (bottoms, tops): (Vec<&Build>, Vec<&Build>) = builds.iter().partition(|b| b.kind != 0);
         for b in bottoms.into_iter().chain(tops) {
             let (jobs_before, builds_before) = (call.jobs.len(), call.rec.builds.len());
+            if b.kind == 0 {
+                self.stats.census.instances += if b.instances == 0 { 0 } else { u64::from(b.num_descs) };
+            } else {
+                self.stats.census.bottom(&b.geometries);
+            }
             let staged = if b.kind == 0 { self.stage_top(sp, b, bias, &mut call) } else { self.stage_bottom(sp, b, bias, &mut call) };
             match staged {
                 Ok(s) => {
@@ -1441,6 +1479,11 @@ impl Rt {
         for k in 0..4 {
             self.stats.inputs_altered[k] = u64::from(c[k]);
         }
+        // SAFETY: as above (words 24..29 of the 32).
+        let k = unsafe { std::slice::from_raw_parts(self.counters.ptr.cast::<u32>().add(24), 6) };
+        for (i, &v) in k.iter().enumerate() {
+            self.stats.census.instance_flags[i] = u64::from(v);
+        }
         let unresolved = u64::from(c[4]);
         if unresolved > self.stats.instances_unresolved && umem::loud::strict() {
             umem::loud::fail("xuma-render RT: top-level instances name console structures with no host structure", || format!("{} more (total {unresolved})", unresolved - self.stats.instances_unresolved));
@@ -1833,6 +1876,18 @@ mod tests {
         assert_eq!(asked, vec![64 << 20]);
         // Nothing anywhere: refused after both.
         assert_eq!(place_sized(1 << 20, 64 << 20, |_| None::<(u64, Placed)>), None);
+    }
+
+    /// The census counts the title's geometries as described: OPAQUE or not (triangles only),
+    /// transformed, AABBs; a null slot is not a geometry.
+    #[test]
+    fn the_census_counts_geometries_as_the_title_described_them() {
+        use super::Census;
+        use frame::hwrt::{Geometry, NULL_GEOMETRY};
+        let g = |kind, flags, transform| Geometry { kind, flags, data: [transform, 0, 0, 0, 0, 0] };
+        let mut c = Census::default();
+        c.bottom(&[g(0, 1, 0), g(0, 0, 0x100), g(0, 2, 0), g(1, 1, 0), g(NULL_GEOMETRY, 0, 0)]);
+        assert_eq!((c.triangles_opaque, c.triangles_non_opaque, c.triangles_transformed, c.aabbs), (1, 2, 1, 1));
     }
 
     /// The postbuild answers of a built structure: a compactable bottom level's compacted size from

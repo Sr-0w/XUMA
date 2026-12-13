@@ -148,3 +148,50 @@ generator of the right kind; RT-I1 removes missing geometry under pressure. To s
 * the probe frame on an eye or glass pixel indoors: its G-buffer planes (is the roughness plane
   written by the right export?) and the reflection resolve's inputs;
 * STATE's open item "the 3D turns white" (lighting 8-9 where the reference has 2): exposure.
+
+## 7. The full chain for what eye and glass shading reads (2026-12-13, after xr101)
+
+The ray-traced programs of the store, named by the disassembler (local notes; hashes here): the
+reflections trace into a visibility buffer (`08e50a38`, `0fa0a1fc`, `381ef164`, `41d94341`,
+`6d7fe774`, `8e5d070d`), then gather passes shade the hits (`aeb93e08`, `3592426e`; alpha:
+`3d121c93`, `36f04a4e`; deferred: `be1e7049`, `c44697c4`, `47c46db3`, `645f9200`), plus a
+screen-projected reflection trace (`be59cd59`). Indirect light: screen probes (`0f9382de`,
+`3adb6fc8`, `306e8053`, `9ac4b1d1`, `f22a76fc`, `ca91c139`, `d5f6125b`, `f76abe01`) and the
+irradiance cache (`a74a0746`, `b58eb3ca`, `5f13c955`, `f607780a`). So a reflection on an eye or a
+glass pixel is shaded from the hit's identity (instance, geometry, primitive, barycentrics): an
+index that differs from the console's makes the gather read another triangle or material.
+
+| Link | Console reference | XUMA | Status |
+|---|---|---|---|
+| TLAS found by a program | SRV record of a root table: `(dw0 & ~0xFF) \| (dw1 & 0xFFFF) << 32` (2.5) | slot address (`desc::structure`) looked up in the keys `publish` writes | matches (address 256-aligned, 48 bits) |
+| Instance record | 64 bytes: 3x4 transform, id 24 + mask 8, contribution 24 + flags 8, structure address (header) | words copied, flags `& 0xF` (rebraid hints dropped, 2.1), address made the host's; unresolved: inactive, counted | matches by construction; `xr-rt-probe`; census below |
+| Instance order (InstanceIndex) | the instance's position in the description | same order and count (an unresolved one stays, inactive) | matches |
+| Geometry flags | OPAQUE 1, NO_DUPLICATE_ANYHIT 2 (header); opacity `(force \| geom & 1) == 1` (2.1) | `flags & 3` given to Vulkan, same bits | matches; census below |
+| GeometryIndex | the geometry's position | an empty geometry keeps a place | matches |
+| PrimitiveIndex, barycentrics | the triangle's position in the description; API vertex order | inputs pass keeps the title's order; Vulkan numbers by input | matches for plain indices; meshlet indices (format 53) and positions of format 16 decoded as the old renderer did: **no console reference found for either** (the API header has neither; to settle in Ghidra on the title's builder) |
+| Hit vertices | object space, decompressed by the header's scale, translation, rotation (2.1, `GetHitTriangleVertexPositions`) | position fetch: object space, geometry transform applied (2.4); header answered "not compressed" | matches |
+| Opacity, culling, mask of the query | console traversal (2.1) | lifted flags, mask | translator domain, consistent (2.1) |
+| Candidate order | nearest box first, `t < TCurrent` | driver's order | T2 (translator) |
+| Structure present | the console never refuses | refusals under pressure | RT-I1 (fixed) |
+| Structures' synchronisation | builds in list order | inputs pass after `ALL_COMMANDS` writes, builds visible to every later reader (`RtRecord::record`) | read, correct |
+| Differential of the whole chain | the walk over the title's own structures | `XUMA_RT_PARITY` compares, per loop, status, T, primitive, barycentrics, vertices | **not wired in xuma-render** (R-1 below) |
+
+### RT-I2: a census of what the title asks (this commit)
+* `RtStats::census`: triangle geometries with and without OPAQUE, transformed, AABBs (from the
+  title's descriptions, per build), instances asked, and from the instances pass the instances
+  with FORCE_OPAQUE, FORCE_NON_OPAQUE, CULL_DISABLE, FRONT_COUNTERCLOCKWISE, a rebraid hint, mask 0
+  (`rt_inputs.comp` counters 24-29, an atomic only for an instance with such a bit).
+* Why: whether glass and eyes can be non-opaque at all decides whether the queries' opacity
+  matters to them; mask-0 instances are never hit.
+* Test: `rt::tests::the_census_counts_geometries_as_the_title_described_them`; the shader part
+  is read on the run's report line.
+
+### R-1: RT parity in xuma-render (not my files: heap, push, renderer)
+`XUMA_RT_PARITY=1` translations count per loop in the view at `USER_MEMORY_BASE + FLAT_PAST`
+(`vkshader emit/rt_parity.rs` `parity_at`). xuma-render gives `memory_base = 0` (`renderer.rs`
+`PushCtx`) and has no diagnostic buffer there: the counts would go to the title's heap slot of
+that index. Needed: a host-visible buffer of `RT_PARITY_AT + RT_PARITY_ENTRIES * RT_PARITY_WORDS
+* 4` bytes behind a heap slot of our own, that slot passed as `memory_base - FLAT_PAST`'s base,
+and the report vkback had (`flatviews.rs` `rt_parity_report`, a rule-32 error per diverging
+loop). With `XUMA_HW_RT_BUILDER=1` (the title's builder writes its structures too) it is the
+differential test of every link above at once, on the real frame.
