@@ -1,5 +1,49 @@
 # Vulkan backend: state (read first after a compaction)
 
+## 2026-12-13 night: T-pose traced to the mesh read side; RT interior; device loss in xr98
+
+### T-pose (F3), xr98-xr100, the fidelity agent with the console ISA
+- **The bone remap is sound.** It is a typed view in format 57 (R16_UINT, 2 bytes, the console
+  header's numbering), 2126 elements over 0x109c bytes, and holds real u16 indices, the same on
+  CPU and GPU. The earlier "x2" and "all zero" readings were display artefacts of the probe:
+  16-bit pairs printed as denormal floats, and hex description words read as decimal. Fixed in
+  a6306e6.
+- **The skinning outputs land.** The program's used_resources and its buffer_store V# (table 0,
+  +0x300/+0x320) make the outputs UAVs u7/u8 at table-0 records 24/25. In xr100 the views are made
+  (pool A 0xfbb600000, 25 MiB; pool B 0xfb8400000, 50 MiB) and the CS_PosOnlyLodSkinning and
+  CS_PedStandardSkinning dispatches write them, so the bytes change within the frame.
+  The probe used to read only 8-16 records per table, which caused the false "no such view" and
+  "last writer: none" readings. Fixed in 3dd6445.
+- **Open:**
+  - the palette rows the remap actually selects;
+  - whether the mesh programs read pools A/B. They read their own table-0 records 33 and 84.
+  The watch had spent its line budget on compute before it reached the mesh draws. 1ba68a3 now
+  gives each program a budget of its own. Next run: R5d.
+
+### RT indoors (glass, eyes too bright; weak indoor light)
+Study of LarpCity, larp-amd, VIctory-7900XTX, Boxon and Darner (docs/xuma/audit/rt-interior.md on
+xuma/rt-interior).
+- **Proven translator gap T1: compacted colour exports.**
+  - The console sends export k to the k-th target enabled in CB_SHADER_MASK. We send mrtN to
+    target N, so G-buffer planes are swapped.
+  - LarpCity fixed the same gap (PR 3260).
+  - Agent on xuma/translator-exports: T1, plus TMin (T3), v_rcp (T4) and the min-T accumulators
+    of lifted ray-query loops (T2).
+- **043007f, RT structures under full VRAM.** RT structure placement now retries at the exact size
+  when a whole chunk is refused anywhere. This was the single cause of `rt_builds_failed`,
+  `rt_instances_unresolved` and `rt_copies_refused`, all intermittent. CPU-tested; GPU not yet.
+
+### Device loss in xr98 (regression; none since xr80)
+Before it, two loud invariants fired:
+- textures put off past the submission that let their room go (they read null);
+- placed texture views reaching the entry writer (`placed_views_not_made` 8174).
+Agent on xuma/device-lost.
+
+### Rules (lead, 2026-12-13)
+- GDKX and Ghidra are mandatory to verify rendering correctness and resource paths. Written in
+  AGENTS.md, CLAUDE.md and the agents' brief.
+- LarpCity and larp-amd runs serve as the correct in-game reference whenever needed.
+
 ## 2026-12-12 evening: gameplay runs suspended; completeness and wiring audit in five domains
 
 ### What the runs showed

@@ -10,6 +10,15 @@
   * A structural gain is taken when it is found, whichever pass it belongs to.
   * Work that a planned redesign will replace soon is not polished first.
 
+## Now (2026-12-13)
+1. **T-pose (F3).** R5d probe (mesh reads of records 33/84 against pools A/B; palette rows at the
+   remapped indices). Then the fix at the source, with a test.
+2. **Translator T1 (compacted exports)**, T3, T4 and T2 (T2 may need the lead's decision), then one
+   rebake and a warm, then the indoor scenes (prison, plane) against a LarpCity reference.
+3. **Device loss in xr98** and its two invariants: fix, then a VVL run.
+4. **Integrate** rt-interior (043007f) after its GPU check (xr-rt-probe).
+5. Then the remaining items below: F4 black water, LOD, VRAM, performance, vkback removal.
+
 ## Now (2026-12-12 evening): completeness audit before any further gameplay run
 1. **The five domain audits** (STATE.md, latest entry). Each one completes and wires its domain,
    with a test for every fix. The integrator runs the GPU tests they ask for and the census run,
