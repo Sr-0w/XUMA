@@ -637,10 +637,29 @@ pub fn dword_rows(b: &[u8]) -> String {
     b.chunks_exact(4).map(|c| format!("{:#x}", u32::from_le_bytes([c[0], c[1], c[2], c[3]]))).collect::<Vec<_>>().join(" ")
 }
 
-/// Bytes as float4 rows, for the watch lines.
+/// Bytes as u16 words, for the watch lines of 2-byte element views (a bone remap of 16-bit indices).
+pub fn u16_rows(b: &[u8]) -> String {
+    b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]).to_string()).collect::<Vec<_>>().join(" ")
+}
+
+/// One dword of a watch line: a float when its bits are a normal float, else its hex bits, so
+/// integers (indices, packed 16-bit pairs) never print as a denormal "0.0000".
+pub fn word(c: [u8; 4]) -> String {
+    let bits = u32::from_le_bytes(c);
+    let exponent = (bits >> 23) & 0xff;
+    if bits == 0 {
+        "0".to_owned()
+    } else if exponent == 0 || exponent == 0xff {
+        format!("{bits:#x}")
+    } else {
+        format!("{:.4}", f32::from_bits(bits))
+    }
+}
+
+/// Bytes as float4 rows, for the watch lines (non-float bits in hex, see `word`).
 pub fn float4_rows(b: &[u8]) -> String {
     b.chunks(16)
-        .map(|row| format!("({})", row.chunks_exact(4).map(|c| format!("{:.4}", f32::from_le_bytes([c[0], c[1], c[2], c[3]]))).collect::<Vec<_>>().join(" ")))
+        .map(|row| format!("({})", row.chunks_exact(4).map(|c| word([c[0], c[1], c[2], c[3]])).collect::<Vec<_>>().join(" ")))
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -704,6 +723,10 @@ mod tests {
         assert_eq!(h[0], Indexed { from: Dwords { view: TableView { table: 1, index: 8 }, dword: 17, count: 1 }, into: IndexedInto::Heap { base: None }, count: 16 });
         assert_eq!(h[1].into, IndexedInto::Heap { base: Some(Dwords { view: TableView { table: 1, index: 0 }, dword: 12, count: 1 }) });
         assert_eq!(dword_rows(&[1, 0, 0, 0, 0xff, 0xff, 0xff, 0xff]), "0x1 0xffffffff");
+        // Two 16-bit indices (5, 18) are a denormal as a float: shown in hex, and as u16.
+        assert_eq!(float4_rows(&[5, 0, 18, 0, 0, 0, 0x80, 0x3f]), "(0x120005 1.0000)");
+        assert_eq!(u16_rows(&[5, 0, 18, 0]), "5 18");
+        assert_eq!(float4_rows(&[0, 0, 0, 0]), "(0)");
     }
 
     #[test]
@@ -807,7 +830,7 @@ mod tests {
     #[test]
     fn rows_are_float4s() {
         let b: Vec<u8> = [1.0f32, 0.0, 0.0, 2.5, 0.5, 1.0, 0.0, 0.0].iter().flat_map(|f| f.to_le_bytes()).collect();
-        assert_eq!(float4_rows(&b), "(1.0000 0.0000 0.0000 2.5000) (0.5000 1.0000 0.0000 0.0000)");
+        assert_eq!(float4_rows(&b), "(1.0000 0 0 2.5000) (0.5000 1.0000 0 0)");
     }
 
     #[test]

@@ -454,7 +454,7 @@ impl Renderer {
             _ => return None,
         };
         let span = crate::probe::buffer_view_span(base, size, unordered, &words)?;
-        let words = format!("[{record} buffer {base:#x}+{size:#x} desc {words:x?}: {span}]");
+        let words = format!("[{record} buffer {base:#x}+{size:#x} desc (decimal) {words:?}: {span}]");
         Some(BufView { index, unordered, range: (span.at, span.len), extent: (base, size), element: span.element, words })
     }
 
@@ -843,7 +843,7 @@ impl Renderer {
             };
             let len = range.1.min(INDEXED_BYTES);
             let cpu = Self::read_cpu(range.0, len as usize);
-            let rows = |b: &Vec<u8>| if element == 4 { crate::probe::dword_rows(b) } else { crate::probe::float4_rows(b) };
+            let rows = |b: &Vec<u8>| match element { 4 => crate::probe::dword_rows(b), 2 => format!("u16 {}", crate::probe::u16_rows(b)), _ => crate::probe::float4_rows(b) };
             out.push(format!("{head} {name}: at {:#x}+{len:#x}{} | cpu at the call {}", range.0, if unordered { " (written by the call)" } else { "" }, cpu.as_ref().map_or("unreadable".to_owned(), rows)));
             if let Some(b) = cpu {
                 ranges.push((range.0, len as usize, b));
